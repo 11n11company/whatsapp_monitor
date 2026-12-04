@@ -56,16 +56,14 @@ app.use(
 
       const allowedOrigins = [
         ...configuredOrigins,
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:3000',
+        'https://whatsapp-monitor-teal.vercel.app',
+        ...(config.env !== 'production'
+          ? ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000']
+          : []),
       ];
 
-      // Allow exact match or any Vercel deployment (*.vercel.app)
-      if (
-        allowedOrigins.includes(origin) ||
-        origin.endsWith('.vercel.app')
-      ) {
+      // Allow only explicitly configured production origins (never open wildcard subdomains)
+      if (allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
 

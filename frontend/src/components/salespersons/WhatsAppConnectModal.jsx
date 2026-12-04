@@ -23,8 +23,6 @@ export default function WhatsAppConnectModal({
   onClose,
   onStatusChange,
 }) {
-  if (!isOpen || !salesperson) return null;
-
   const [status, setStatus] = useState('Initializing');
   const [syncStatus, setSyncStatus] = useState('Waiting for device pairing');
   const [syncProgress, setSyncProgress] = useState(null);
@@ -41,15 +39,17 @@ export default function WhatsAppConnectModal({
   const [disconnecting, setDisconnecting] = useState(false);
 
   const pollIntervalRef = useRef(null);
+  const salespersonId = salesperson?.id;
 
   // Initialize connection upon opening modal
   const startConnection = async () => {
+    if (!salespersonId) return;
     try {
       setLoading(true);
       setError(null);
       setStatus('Initializing');
 
-      const res = await whatsappAPI.connect(salesperson.id);
+      const res = await whatsappAPI.connect(salespersonId);
       if (res.success && res.data) {
         setStatus(res.data.status || 'Connecting');
         if (res.data.syncStatus) setSyncStatus(res.data.syncStatus);
@@ -60,7 +60,7 @@ export default function WhatsAppConnectModal({
         }
         setIsDemo(res.data.isDemo ?? false);
         setProviderName(res.data.provider || 'baileys');
-        if (onStatusChange) onStatusChange(salesperson.id, res.data.status);
+        if (onStatusChange) onStatusChange(salespersonId, res.data.status);
       }
     } catch (err) {
       const msg = err.response?.data?.message || err.message || 'Failed to initialize WhatsApp connection.';
@@ -73,8 +73,9 @@ export default function WhatsAppConnectModal({
 
   // Poll connection status
   const checkStatus = async () => {
+    if (!salespersonId) return;
     try {
-      const res = await whatsappAPI.getStatus(salesperson.id);
+      const res = await whatsappAPI.getStatus(salespersonId);
       if (res.success && res.data) {
         setStatus(res.data.status);
         if (res.data.syncStatus) setSyncStatus(res.data.syncStatus);
@@ -91,7 +92,7 @@ export default function WhatsAppConnectModal({
           setQrExpiresAt(null);
         }
 
-        if (onStatusChange) onStatusChange(salesperson.id, res.data.status);
+        if (onStatusChange) onStatusChange(salespersonId, res.data.status);
       }
     } catch (err) {
       console.warn('Status poll notice:', err.message);
@@ -144,44 +145,66 @@ export default function WhatsAppConnectModal({
 
   // Lifecycle initialization, SSE live subscription & fast status poll
   useEffect(() => {
+    if (!isOpen || !salespersonId) return;
+
     startConnection();
 
     // Fast status poll every 1.2s to pick up QR immediately
     pollIntervalRef.current = setInterval(checkStatus, 1200);
 
-    // Live status subscription via SSE
+    // Live status subscription via SSE with scoped ticket
     let eventSource = null;
-    try {
-      const sseUrl = whatsappAPI.getLiveStreamUrl();
-      eventSource = new EventSource(sseUrl);
+    let isMounted = true;
 
-      eventSource.onmessage = (event) => {
+    const connectSSE = async () => {
+      try {
+        let ticket = null;
         try {
-          const data = JSON.parse(event.data);
-          if (data.salespersonId === salesperson.id) {
-            if (data.type === 'connection_status') {
-              setStatus(data.status);
-              if (data.syncStatus) setSyncStatus(data.syncStatus);
-              if (data.status === 'Connected') {
-                setQrCodeData(null);
-                setQrExpiresAt(null);
-              }
-              if (onStatusChange) onStatusChange(salesperson.id, data.status);
-            }
-            if (data.type === 'sync_progress') {
-              setSyncStatus(data.status);
-              if (data.progress) setSyncProgress(data.progress);
-            }
+          const ticketRes = await whatsappAPI.getStreamTicket();
+          if (ticketRes.success && ticketRes.ticket) {
+            ticket = ticketRes.ticket;
           }
-        } catch {}
-      };
-    } catch {}
+        } catch {
+          return;
+        }
+        if (!isMounted || !ticket) return;
+
+        const sseUrl = whatsappAPI.getLiveStreamUrl(ticket);
+        eventSource = new EventSource(sseUrl);
+
+        eventSource.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            if (data.salespersonId === salespersonId) {
+              if (data.type === 'connection_status') {
+                setStatus(data.status);
+                if (data.syncStatus) setSyncStatus(data.syncStatus);
+                if (data.status === 'Connected') {
+                  setQrCodeData(null);
+                  setQrExpiresAt(null);
+                }
+                if (onStatusChange) onStatusChange(salespersonId, data.status);
+              }
+              if (data.type === 'sync_progress') {
+                setSyncStatus(data.status);
+                if (data.progress) setSyncProgress(data.progress);
+              }
+            }
+          } catch {}
+        };
+      } catch {}
+    };
+
+    connectSSE();
 
     return () => {
+      isMounted = false;
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
       if (eventSource) eventSource.close();
     };
-  }, [salesperson.id]);
+  }, [isOpen, salespersonId]);
+
+  if (!isOpen || !salesperson) return null;
 
   // Handle QR Refresh
   const handleRefreshQR = async () => {

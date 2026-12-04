@@ -4,6 +4,7 @@ const CustomerModel = require('../../models/customerModel');
 const ConversationModel = require('../../models/conversationModel');
 const MessageModel = require('../../models/messageModel');
 const MediaModel = require('../../models/mediaModel');
+const MediaService = require('../media/mediaService');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 
 /**
@@ -453,12 +454,30 @@ class MessageHandler {
           const fileSizeBytes = Number(mediaPayload.fileLength || 0);
           const fileName = mediaPayload.fileName || defaultName;
 
-          const mediaRecord = await MediaModel.create({
-            fileName,
-            filePath: `pending_${messageId}${ext}`,
-            mimeType,
-            fileSizeBytes,
-          });
+          let mediaRecord = null;
+          // Attempt real Baileys encrypted media download when an active socket and mediaKey are present
+          const canDownloadRealMedia = Boolean(
+            socket &&
+            mediaPayload.mediaKey &&
+            (mediaPayload.url || mediaPayload.directPath)
+          );
+
+          if (canDownloadRealMedia) {
+            const buffer = await MediaService.downloadBaileysMedia(rawMsg, socket);
+            if (Buffer.isBuffer(buffer) && buffer.length > 0) {
+              mediaRecord = await MediaService.savePrivateMedia(buffer, fileName, mimeType);
+            }
+          }
+
+          if (!mediaRecord) {
+            mediaRecord = await MediaModel.create({
+              fileName,
+              filePath: `pending_${messageId}${ext}`,
+              mimeType,
+              fileSizeBytes,
+            });
+          }
+
           if (mediaRecord) {
             mediaId = mediaRecord.id;
           }

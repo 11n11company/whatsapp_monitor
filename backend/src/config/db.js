@@ -21,6 +21,17 @@ function sanitizeError(msg) {
     .replace(/password=[^\s;]+/gi, 'password=*****');
 }
 
+// Detect fatal connection or tenant errors so health status never reports stale "connected: true"
+function isConnectionError(err) {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  if (code.startsWith('08') || code.startsWith('57P')) return true;
+  return /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ECONNRESET|tenant\/user|Connection terminated|timeout expired/i.test(
+    msg
+  );
+}
+
 // Build PostgreSQL connection pool configuration
 const poolConfig = {
   host: config.db.host,
@@ -137,7 +148,12 @@ async function query(text, params = []) {
       const duration = Date.now() - start;
       return res;
     } catch (err) {
-      console.error('[DB Query Error]:', sanitizeError(err.message));
+      const sanitized = sanitizeError(err.message);
+      if (isConnectionError(err)) {
+        isConnected = false;
+        dbError = sanitized;
+      }
+      console.error('[DB Query Error]:', sanitized);
       throw err;
     }
   }
@@ -625,11 +641,15 @@ async function query(text, params = []) {
     return { rows: [{ total: list.length.toString() }], rowCount: 1 };
   }
 
-  // Customers: Find by salesperson and whatsappId
-  if (normalized.includes('from customers') && normalized.includes('salesperson_id = $1 and whatsapp_id = $2')) {
+  // Customers: Find by salesperson and whatsappId (or lid_jid)
+  if (
+    normalized.includes('from customers') &&
+    normalized.includes('salesperson_id = $1') &&
+    (normalized.includes('whatsapp_id = $2') || normalized.includes('(whatsapp_id = $2'))
+  ) {
     const [spId, waId] = params;
     const found = mockStore.customers.find(
-      c => c.salesperson_id === spId && c.whatsapp_id === waId
+      c => c.salesperson_id === spId && (c.whatsapp_id === waId || c.lid_jid === waId)
     );
     return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
   }
@@ -958,10 +978,28 @@ async function query(text, params = []) {
   return { rows: [], rowCount: 0 };
 }
 
+async function ping() {
+  if (!pool) return { connected: false, error: 'Pool not initialized' };
+  try {
+    const client = await pool.connect();
+    await client.query('SELECT 1');
+    client.release();
+    isConnected = true;
+    dbError = null;
+    return { connected: true, error: null };
+  } catch (err) {
+    isConnected = false;
+    dbError = sanitizeError(err.message);
+    return { connected: false, error: dbError };
+  }
+}
+
 module.exports = {
   pool,
   query,
   testConnection,
+  ping,
+  isConnectionError,
   getStatus: () => ({
     connected: isConnected,
     database: config.db.database,

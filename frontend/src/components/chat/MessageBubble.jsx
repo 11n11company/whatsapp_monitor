@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   CheckCheck,
   FileText,
@@ -17,6 +17,40 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
   const isOutgoing = message.direction === 'outgoing';
   const type = (message.message_type || 'text').toLowerCase();
   const hasMedia = Boolean(message.media_id);
+  const needsInlineMedia = hasMedia && ['image', 'video', 'audio'].includes(type);
+
+  const [mediaUrl, setMediaUrl] = useState(null);
+  const [mediaError, setMediaError] = useState(false);
+
+  useEffect(() => {
+    if (!needsInlineMedia || !message.media_id) {
+      setMediaUrl(null);
+      setMediaError(false);
+      return;
+    }
+
+    let isSubscribed = true;
+    setMediaError(false);
+
+    mediaAPI
+      .getTicket(message.media_id)
+      .then((res) => {
+        if (isSubscribed && res?.ticket) {
+          setMediaUrl(mediaAPI.getUrl(message.media_id, res.ticket));
+        } else if (isSubscribed) {
+          setMediaError(true);
+        }
+      })
+      .catch(() => {
+        if (isSubscribed) {
+          setMediaError(true);
+        }
+      });
+
+    return () => {
+      isSubscribed = false;
+    };
+  }, [needsInlineMedia, message.media_id]);
 
   // Formatted time (e.g. 2:15 PM)
   const formattedTime = message.message_timestamp
@@ -69,19 +103,19 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
                 }
                 className="relative cursor-pointer group rounded-lg overflow-hidden border border-gray-200 bg-gray-100 max-h-56 flex items-center justify-center"
               >
-                <img
-                  src={mediaAPI.getUrl(message.media_id)}
-                  alt="WhatsApp Image Attachment"
-                  className="w-full h-auto object-cover group-hover:scale-102 transition-transform duration-200"
-                  onError={(e) => {
-                    e.target.style.display = 'none';
-                    e.target.nextSibling.style.display = 'flex';
-                  }}
-                />
-                <div className="hidden flex-col items-center justify-center p-6 text-gray-400 gap-1">
-                  <ImageIcon className="w-8 h-8" />
-                  <span className="text-[10px]">Click to view image</span>
-                </div>
+                {mediaUrl && !mediaError ? (
+                  <img
+                    src={mediaUrl}
+                    alt="WhatsApp Image Attachment"
+                    className="w-full h-auto object-cover group-hover:scale-102 transition-transform duration-200"
+                    onError={() => setMediaError(true)}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center p-6 text-gray-400 gap-1">
+                    <ImageIcon className="w-8 h-8" />
+                    <span className="text-[10px]">{mediaError ? 'Image unavailable' : 'Loading preview...'}</span>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="p-3 bg-black/5 rounded-lg flex items-center gap-2 text-gray-600 text-[11px]">
@@ -97,16 +131,17 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
 
         {type === 'video' && (
           <div className="space-y-1.5">
-            {hasMedia ? (
+            {hasMedia && mediaUrl && !mediaError ? (
               <video
-                src={mediaAPI.getUrl(message.media_id)}
+                src={mediaUrl}
                 controls
                 className="w-full max-h-56 rounded-lg bg-black object-contain shadow-xs"
+                onError={() => setMediaError(true)}
               />
             ) : (
               <div className="p-3 bg-black/5 rounded-lg flex items-center gap-2 text-gray-600 text-[11px]">
                 <VideoIcon className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>[Video Attachment]</span>
+                <span>{hasMedia && mediaError ? 'Video unavailable' : '[Video Attachment]'}</span>
               </div>
             )}
             {message.message_text && message.message_text !== '[Video Attachment]' && (
@@ -117,18 +152,18 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
 
         {type === 'audio' && (
           <div className="space-y-1">
-            {hasMedia ? (
+            {hasMedia && mediaUrl && !mediaError ? (
               <div className="p-2 bg-white/70 rounded-lg border border-gray-200 flex flex-col gap-1">
                 <div className="flex items-center gap-1.5 text-[10px] font-semibold text-gray-600">
                   <Music className="w-3.5 h-3.5 text-[#075E54]" />
                   <span>Voice / Audio Note</span>
                 </div>
-                <audio src={mediaAPI.getUrl(message.media_id)} controls className="w-full h-8" />
+                <audio src={mediaUrl} controls className="w-full h-8" onError={() => setMediaError(true)} />
               </div>
             ) : (
               <div className="p-2.5 bg-black/5 rounded-lg flex items-center gap-2 text-gray-700">
                 <Music className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>Voice / Audio Message</span>
+                <span>{hasMedia && mediaError ? 'Voice / Audio Unavailable' : 'Voice / Audio Message'}</span>
               </div>
             )}
           </div>

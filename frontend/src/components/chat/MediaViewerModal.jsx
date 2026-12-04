@@ -83,15 +83,24 @@ export default function MediaViewerModal({ isOpen, mediaId, fileName, mimeType, 
 
         {/* Content Body */}
         <div className="p-3 sm:p-6 overflow-y-auto flex-1 flex flex-col items-center justify-center bg-gray-900/5 min-h-[260px]">
-          {isImage ? (
+          {loadError ? (
+            <div className="p-6 sm:p-8 text-center bg-white rounded-xl shadow-xs border border-amber-200 max-w-md flex flex-col items-center gap-3 w-full">
+              <div className="w-14 h-14 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center">
+                <AlertCircle className="w-7 h-7" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-gray-900">Media Unavailable</h4>
+                <p className="text-xs text-gray-500 mt-1">
+                  This attachment could not be loaded. It may still be pending download or has expired on WhatsApp servers.
+                </p>
+              </div>
+            </div>
+          ) : isImage ? (
             <img
               src={mediaUrl}
               alt={fileName || 'Image preview'}
               className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-md"
-              onError={(e) => {
-                e.target.style.display = 'none';
-                if (e.target.nextSibling) e.target.nextSibling.style.display = 'flex';
-              }}
+              onError={() => setLoadError(true)}
             />
           ) : isVideo ? (
             <video
@@ -100,6 +109,7 @@ export default function MediaViewerModal({ isOpen, mediaId, fileName, mimeType, 
               autoPlay
               playsInline
               className="max-h-[65vh] max-w-full rounded-lg shadow-md"
+              onError={() => setLoadError(true)}
             >
               Your browser does not support HTML5 video streaming.
             </video>
@@ -109,7 +119,7 @@ export default function MediaViewerModal({ isOpen, mediaId, fileName, mimeType, 
                 <Music className="w-7 h-7" />
               </div>
               <p className="text-xs font-semibold text-gray-700 text-center truncate max-w-full">{fileName}</p>
-              <audio src={mediaUrl} controls className="w-full" />
+              <audio src={mediaUrl} controls className="w-full" onError={() => setLoadError(true)} />
             </div>
           ) : (
             <div className="p-6 sm:p-8 text-center bg-white rounded-xl shadow-xs border border-gray-200 max-w-md flex flex-col items-center gap-3 w-full">

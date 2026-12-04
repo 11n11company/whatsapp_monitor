@@ -3,15 +3,21 @@ const db = require('../config/db');
 const config = require('../config/env');
 const ConnectionManager = require('../services/whatsapp/ConnectionManager');
 const Migrator = require('../db/migrator');
+const { authenticateToken } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
 router.get('/health', async (req, res) => {
+  // Run a lightweight live probe so /api/health never reports stale connection state
+  const pingRes = await db.ping();
   const dbStatus = db.getStatus();
   const provider = ConnectionManager.getProvider();
 
+  let dbConnected = Boolean(pingRes.connected);
+  let dbError = pingRes.error || dbStatus.error || null;
   let schemaStatus = { verified: false, tablesCount: 0 };
-  if (dbStatus.connected) {
+
+  if (dbConnected) {
     try {
       let verification = await Migrator.verifySchema();
       if (!verification.verified) {
@@ -27,12 +33,19 @@ router.get('/health', async (req, res) => {
         adminSeeded: verification.adminCount > 0,
       };
     } catch (err) {
+      if (db.isConnectionError(err)) {
+        dbConnected = false;
+        dbError = err.message;
+      }
       schemaStatus = { verified: false, error: err.message };
     }
   }
 
+  const isHealthy = dbConnected && schemaStatus.verified;
+  const isProduction = config.env === 'production';
+
   const healthData = {
-    status: 'ok',
+    status: isHealthy ? 'ok' : isProduction ? 'degraded' : 'ok',
     service: 'whatsapp-monitor-backend',
     phase: 'Phase 5 - Customer Management and WhatsApp Message Storage',
     timestamp: new Date().toISOString(),
@@ -48,12 +61,12 @@ router.get('/health', async (req, res) => {
     },
     database: {
       type: 'PostgreSQL',
-      connected: dbStatus.connected,
+      connected: dbConnected,
       host: dbStatus.host,
       database: dbStatus.database,
-      status: dbStatus.connected ? 'healthy' : 'disconnected (fallback ready)',
+      status: dbConnected ? (schemaStatus.verified ? 'healthy' : 'schema_unverified') : isProduction ? 'unhealthy' : 'disconnected (fallback ready)',
       schema: schemaStatus,
-      ...(dbStatus.error && { error: dbStatus.error }),
+      ...(dbError && { error: dbError }),
     },
     version: '1.0.0',
   };
@@ -61,8 +74,8 @@ router.get('/health', async (req, res) => {
   res.status(200).json(healthData);
 });
 
-// Explicit migration trigger endpoint
-router.post('/health/migrate', async (req, res) => {
+// Explicit migration trigger endpoint (admin authenticated)
+router.post('/health/migrate', authenticateToken, async (req, res) => {
   const dbStatus = db.getStatus();
   if (!dbStatus.connected) {
     return res.status(503).json({ success: false, message: 'Database not connected', error: dbStatus.error });
