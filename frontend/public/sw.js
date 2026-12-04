@@ -9,7 +9,7 @@
  * 3. Bypasses all non-GET requests and authenticated endpoints natively to network.
  */
 
-const CACHE_NAME = 'wam-app-shell-v1';
+const CACHE_NAME = 'wam-app-shell-v2';
 
 // Static application shell assets to pre-cache
 const PRECACHE_ASSETS = [

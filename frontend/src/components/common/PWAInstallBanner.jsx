@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Download, Share, PlusSquare, X, CheckCircle, Smartphone } from 'lucide-react';
+import { Download, Share, PlusSquare, X } from 'lucide-react';
 
 export default function PWAInstallBanner() {
   const [deferredPrompt, setDeferredPrompt] = useState(null);
@@ -77,9 +77,11 @@ export default function PWAInstallBanner() {
       {/* Top Notification Install Banner */}
       <div className="bg-gradient-to-r from-[#075E54] to-[#128C7E] text-white px-4 py-2.5 shadow-md flex items-center justify-between gap-3 text-xs z-20">
         <div className="flex items-center gap-2.5 truncate">
-          <div className="w-7 h-7 rounded-lg bg-white/20 flex items-center justify-center shrink-0">
-            <Smartphone className="w-4 h-4 text-[#25D366]" />
-          </div>
+          <img
+            src="/icons/icon-192.png"
+            alt="WhatsApp Monitor"
+            className="w-7 h-7 rounded-lg object-contain shrink-0"
+          />
           <div className="truncate">
             <span className="font-bold tracking-tight">Install WhatsApp Monitor</span>
             <span className="hidden sm:inline text-emerald-100 ml-1.5 font-normal">
@@ -113,9 +115,11 @@ export default function PWAInstallBanner() {
           <div className="bg-white rounded-2xl w-full max-w-sm p-5 shadow-2xl border border-gray-200 text-gray-800 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-gray-100">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-full bg-[#075E54] text-white flex items-center justify-center font-bold text-xs">
-                  <Smartphone className="w-4 h-4 text-[#25D366]" />
-                </div>
+                <img
+                  src="/icons/icon-192.png"
+                  alt="WhatsApp Monitor"
+                  className="w-8 h-8 rounded-lg object-contain shrink-0"
+                />
                 <div>
                   <h3 className="font-bold text-sm text-gray-900">Install on iPhone</h3>
                   <p className="text-[11px] text-gray-500">Safari Home Screen Installation</p>

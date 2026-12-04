@@ -7,7 +7,6 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
-  PhoneCall,
   ArrowRight,
   Info,
 } from 'lucide-react';
@@ -78,9 +77,11 @@ export default function LoginPage() {
       <div className="w-full max-w-md bg-white rounded-2xl sm:rounded-3xl shadow-xl shadow-gray-200/60 border border-gray-200/80 p-6 sm:p-8">
         {/* Brand Header inside White Card */}
         <div className="text-center mb-6">
-          <div className="inline-flex items-center justify-center w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-[#075E54] text-white shadow-lg shadow-emerald-950/20 mb-3">
-            <PhoneCall className="w-7 h-7 sm:w-8 sm:h-8 text-[#25D366]" />
-          </div>
+          <img
+            src="/icons/icon-192.png"
+            alt="WhatsApp Monitor"
+            className="w-16 h-16 sm:w-20 sm:h-20 mx-auto mb-3 object-contain drop-shadow-md"
+          />
           <h1 className="text-xl sm:text-2xl font-bold text-gray-900 tracking-tight">
             WhatsApp Monitor
           </h1>

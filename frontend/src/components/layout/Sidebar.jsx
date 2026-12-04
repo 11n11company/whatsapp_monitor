@@ -6,7 +6,6 @@ import {
   Settings,
   LogOut,
   X,
-  PhoneCall,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
@@ -46,9 +45,11 @@ export default function Sidebar({ isOpen, onClose }) {
         {/* Brand header */}
         <div className="h-16 px-4 sm:px-5 flex items-center justify-between border-b border-gray-100 bg-[#075E54] text-white shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center text-white">
-              <PhoneCall className="w-5 h-5 text-[#25D366]" />
-            </div>
+            <img
+              src="/icons/icon-192.png"
+              alt="WhatsApp Monitor"
+              className="w-9 h-9 rounded-lg object-contain shrink-0"
+            />
             <div>
               <h1 className="font-bold text-base tracking-wide leading-tight">WhatsApp</h1>
               <p className="text-[11px] text-emerald-200 tracking-wider uppercase font-medium">Enterprise Monitor</p>
