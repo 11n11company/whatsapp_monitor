@@ -6,8 +6,11 @@ const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // 96 bits for GCM
 const TAG_LENGTH = 16; // 128 bits for GCM
 
+const HKDF_SALT = 'whatsapp-monitor-session-kdf-v2';
+const HKDF_INFO = 'aes-256-gcm-session-storage';
+
 /**
- * Derives a 32-byte cryptographic key from the configured secret
+ * Derives a 32-byte cryptographic key from the configured secret using HKDF-SHA256
  * @param {string} [customKey] Optional override key
  * @returns {Buffer} 32-byte Buffer key
  */
@@ -19,7 +22,18 @@ function getEncryptionKey(customKey = null) {
       'Cannot initialize WhatsApp session storage without authenticated encryption at rest.'
     );
   }
-  // Ensure exactly 32 bytes using SHA-256
+  if (typeof crypto.hkdfSync === 'function') {
+    return Buffer.from(crypto.hkdfSync('sha256', Buffer.from(secret, 'utf8'), Buffer.from(HKDF_SALT), Buffer.from(HKDF_INFO), 32));
+  }
+  return crypto.createHash('sha256').update(secret).digest();
+}
+
+/**
+ * Legacy SHA-256 key derivation for backward-compatible decryption of existing session files
+ */
+function getLegacyEncryptionKey(customKey = null) {
+  const secret = customKey || config.sessionEncryptionKey || process.env.SESSION_ENCRYPTION_KEY;
+  if (!secret) return null;
   return crypto.createHash('sha256').update(secret).digest();
 }
 
@@ -59,10 +73,22 @@ function decrypt(encryptedBuffer, key = null) {
   const tag = encryptedBuffer.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
   const ciphertext = encryptedBuffer.subarray(IV_LENGTH + TAG_LENGTH);
 
-  const decipher = crypto.createDecipheriv(ALGORITHM, encKey, iv);
-  decipher.setAuthTag(tag);
-
-  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  try {
+    const decipher = crypto.createDecipheriv(ALGORITHM, encKey, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch (err) {
+    // Seamless fallback for sessions encrypted under legacy SHA-256 key derivation
+    if (!key) {
+      const legacyKey = getLegacyEncryptionKey();
+      if (legacyKey && !legacyKey.equals(encKey)) {
+        const legacyDecipher = crypto.createDecipheriv(ALGORITHM, legacyKey, iv);
+        legacyDecipher.setAuthTag(tag);
+        return Buffer.concat([legacyDecipher.update(ciphertext), legacyDecipher.final()]);
+      }
+    }
+    throw err;
+  }
 }
 
 module.exports = {

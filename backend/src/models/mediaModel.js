@@ -54,6 +54,27 @@ class MediaModel {
     const result = await db.query(queryText, [id]);
     return result.rows[0] || null;
   }
+
+  /**
+   * Update an existing pending media record once background download completes
+   * @param {string} id
+   * @param {Object} data
+   * @returns {Promise<Object|null>}
+   */
+  static async updateDownloadedFile(id, { fileName, filePath, mimeType, fileSizeBytes, checksum }) {
+    const queryText = `
+      UPDATE media_attachments
+      SET file_name = COALESCE($1, file_name),
+          file_path = $2,
+          mime_type = COALESCE($3, mime_type),
+          file_size_bytes = COALESCE($4, file_size_bytes),
+          checksum = COALESCE($5, checksum)
+      WHERE id = $6
+      RETURNING id, file_name, file_path, mime_type, file_size_bytes, checksum, created_at;
+    `;
+    const result = await db.query(queryText, [fileName, filePath, mimeType, fileSizeBytes, checksum, id]);
+    return result.rows[0] || null;
+  }
 }
 
 module.exports = MediaModel;

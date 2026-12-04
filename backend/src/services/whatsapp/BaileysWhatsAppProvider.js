@@ -6,6 +6,7 @@ const WhatsAppProvider = require('./WhatsAppProvider');
 const { useEncryptedAuthState } = require('./encryptedAuthState');
 const MessageHandler = require('./MessageHandler');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
+const WhatsAppAuthModel = require('../../models/whatsappAuthModel');
 const SalespersonModel = require('../../models/salespersonModel');
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
@@ -28,8 +29,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     // In-memory active socket sessions: Map<salespersonId, SessionContext>
     this.activeSessions = new Map();
 
-    // Silent logger to avoid printing session credentials, private keys, or QR data
-    this.logger = pino({ level: 'silent' });
+    // Redacted error-only logger so protocol failures are observable without leaking keys or QR payloads
+    this.logger = pino({
+      level: 'error',
+      redact: {
+        paths: ['creds', 'keys', '*.creds', '*.keys', 'qr', 'pairingCode', 'noiseKey', 'signedIdentityKey'],
+        censor: '[REDACTED]',
+      },
+    });
 
     // Cache latest WhatsApp Web protocol version
     this.cachedVersion = null;
@@ -116,17 +123,18 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
     }
 
+    await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
     const sessionDir = this.getSessionDir(salespersonId);
 
-    // Initialize AES-256-GCM encrypted multi-file auth state
-    let authState = await useEncryptedAuthState(sessionDir);
+    // Initialize AES-256-GCM encrypted auth state (persisted in PostgreSQL + local disk cache)
+    let authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
 
     // If session credentials have any existing 'me' or incomplete keys but device is not connected,
     // clear session directory to initiate a clean QR pairing handshake.
     if (authState.state.creds?.me || !authState.state.creds?.noiseKey) {
       try {
         await authState.clearSession();
-        authState = await useEncryptedAuthState(sessionDir);
+        authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
       } catch (err) {
         console.warn(`[Baileys][${salespersonName}] Stale session cleanup notice:`, err.message);
       }
@@ -688,13 +696,16 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
     }
 
+    await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
     const sessionDir = this.getSessionDir(salespersonId);
     const credsFile = path.join(sessionDir, 'creds.enc');
     const legacyCredsFile = path.join(sessionDir, 'creds.json.enc');
+    const hasDiskCreds = fs.existsSync(credsFile) || fs.existsSync(legacyCredsFile);
+    const hasDbCreds = hasDiskCreds ? true : await WhatsAppAuthModel.hasCredentials(salespersonId);
 
-    // If no encrypted credentials exist on disk, we cannot recover; mark Disconnected
-    if (!fs.existsSync(credsFile) && !fs.existsSync(legacyCredsFile)) {
-      console.log(`[Baileys][${salespersonName}] No credentials found on disk for recovery. Marking Disconnected.`);
+    // If no encrypted credentials exist on disk or in PostgreSQL, we cannot recover; mark Disconnected
+    if (!hasDiskCreds && !hasDbCreds) {
+      console.log(`[Baileys][${salespersonName}] No credentials found on disk or database for recovery. Marking Disconnected.`);
       await this.syncDatabaseState({
         salespersonId,
         status: 'Disconnected',
@@ -708,8 +719,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     }
 
     try {
-      // Initialize AES-256-GCM encrypted auth state
-      const authState = await useEncryptedAuthState(sessionDir);
+      // Initialize AES-256-GCM encrypted auth state (restoring from PostgreSQL if disk was wiped)
+      const authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
 
       // Only attempt socket recovery if credentials represent a paired device
       if (!authState.state.creds?.me) {
@@ -808,6 +819,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       this.activeSessions.delete(salespersonId);
     }
 
+    await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
     const sessionDir = this.getSessionDir(salespersonId);
     if (fs.existsSync(sessionDir)) {
       try {

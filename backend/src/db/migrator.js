@@ -13,6 +13,7 @@ const REQUIRED_TABLES = [
   'messages',
   'media_attachments',
   'lid_mappings',
+  'whatsapp_auth_keys',
 ];
 
 function findSchemaFile() {

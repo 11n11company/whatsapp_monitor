@@ -20,8 +20,6 @@ async function authenticateToken(req, res, next) {
         });
       }
       token = parts[1];
-    } else if (req.query && req.query.token) {
-      token = String(req.query.token);
     }
 
     if (!token) {

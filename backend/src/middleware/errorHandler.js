@@ -14,7 +14,8 @@ function notFoundHandler(req, res, next) {
  * Global Error Handler Middleware
  */
 function errorHandler(err, req, res, next) {
-  const statusCode = err.statusCode || res.statusCode >= 400 ? res.statusCode : 500;
+  const rawStatus = err.statusCode || (res.statusCode >= 400 ? res.statusCode : 500);
+  const statusCode = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
   const message = err.message || 'Internal Server Error';
 
   console.error(`[Error] ${req.method} ${req.originalUrl} -`, err);

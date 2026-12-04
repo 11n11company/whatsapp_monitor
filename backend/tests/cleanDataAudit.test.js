@@ -99,6 +99,15 @@ async function runCleanDataAuditSuite() {
       existingSalespersons = await db.query('SELECT * FROM salespersons WHERE deleted_at IS NULL;');
     } catch {}
 
+    // Safety guard: never allow TRUNCATE against a remote/production Supabase database
+    if (
+      process.env.NODE_ENV === 'production' ||
+      (process.env.DB_HOST && (process.env.DB_HOST.includes('supabase') || process.env.DB_HOST.includes('pooler'))) ||
+      (process.env.DATABASE_URL && process.env.DATABASE_URL.includes('supabase'))
+    ) {
+      throw new Error('[SAFETY ABORT] Refusing to TRUNCATE production/remote Supabase database in test suite!');
+    }
+
     // Purge operational data to test pure empty state baseline
     await db.query('TRUNCATE messages, media_attachments, conversations, customers, whatsapp_sessions, salespersons CASCADE;');
 

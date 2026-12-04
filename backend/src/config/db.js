@@ -67,6 +67,7 @@ const mockStore = {
   adminUsers: [],
   salespersons: [],
   whatsappSessions: [],
+  whatsappAuthKeys: [],
   customers: [],
   conversations: [],
   messages: [],
@@ -175,6 +176,17 @@ async function query(text, params = []) {
       const id = Number(params[0]);
       const user = mockStore.adminUsers.find(u => u.id === id);
       return { rows: user ? [{ ...user }] : [], rowCount: user ? 1 : 0 };
+    }
+
+    // Update password_hash
+    if (normalized.includes('update admin_users') && normalized.includes('password_hash')) {
+      const [newHash, id] = params;
+      const user = mockStore.adminUsers.find(u => u.id === Number(id));
+      if (user) {
+        user.password_hash = newHash;
+        user.updated_at = new Date().toISOString();
+      }
+      return { rows: user ? [{ id: user.id, username: user.username, updated_at: user.updated_at }] : [], rowCount: user ? 1 : 0 };
     }
 
     // Find user by username: WHERE lower(username) = lower($1)
@@ -294,6 +306,7 @@ async function query(text, params = []) {
       removed = mockStore.salespersons.splice(idx, 1)[0];
     }
     mockStore.whatsappSessions = mockStore.whatsappSessions.filter(w => w.salesperson_id !== id);
+    mockStore.whatsappAuthKeys = mockStore.whatsappAuthKeys.filter(k => k.salesperson_id !== id);
     mockStore.customers = mockStore.customers.filter(c => c.salesperson_id !== id);
     mockStore.conversations = mockStore.conversations.filter(c => c.salesperson_id !== id);
     mockStore.messages = mockStore.messages.filter(m => m.salesperson_id !== id);
@@ -942,6 +955,52 @@ async function query(text, params = []) {
   }
 
   // ==========================================
+  // WHATSAPP AUTH KEYS QUERIES
+  // ==========================================
+  if (normalized.includes('whatsapp_auth_keys')) {
+    if (normalized.includes('insert into whatsapp_auth_keys')) {
+      const [salespersonId, keyName, encryptedPayload] = params;
+      const now = new Date().toISOString();
+      const idx = mockStore.whatsappAuthKeys.findIndex(
+        k => k.salesperson_id === salespersonId && k.key_name === keyName
+      );
+      if (idx !== -1) {
+        mockStore.whatsappAuthKeys[idx].encrypted_payload = encryptedPayload;
+        mockStore.whatsappAuthKeys[idx].updated_at = now;
+      } else {
+        mockStore.whatsappAuthKeys.push({
+          salesperson_id: salespersonId,
+          key_name: keyName,
+          encrypted_payload: encryptedPayload,
+          updated_at: now,
+        });
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (normalized.includes('delete from whatsapp_auth_keys')) {
+      const [salespersonId, keyName] = params;
+      mockStore.whatsappAuthKeys = mockStore.whatsappAuthKeys.filter(
+        k => !(k.salesperson_id === salespersonId && (!keyName || k.key_name === keyName))
+      );
+      return { rows: [], rowCount: 1 };
+    }
+    if (normalized.includes('select 1 as exists_flag from whatsapp_auth_keys')) {
+      const [salespersonId] = params;
+      const found = mockStore.whatsappAuthKeys.find(
+        k => k.salesperson_id === salespersonId && k.key_name === 'creds'
+      );
+      return { rows: found ? [{ exists_flag: 1 }] : [], rowCount: found ? 1 : 0 };
+    }
+    if (normalized.includes('from whatsapp_auth_keys')) {
+      const [salespersonId, keyName] = params;
+      const found = mockStore.whatsappAuthKeys.find(
+        k => k.salesperson_id === salespersonId && k.key_name === keyName
+      );
+      return { rows: found ? [{ encrypted_payload: found.encrypted_payload }] : [], rowCount: found ? 1 : 0 };
+    }
+  }
+
+  // ==========================================
   // MEDIA ATTACHMENTS QUERIES (Phase 5)
   // ==========================================
 
@@ -966,6 +1025,21 @@ async function query(text, params = []) {
     const checksum = params[0];
     const found = mockStore.mediaAttachments.find(ma => ma.checksum === checksum);
     return { rows: found ? [{ ...found }] : [], rowCount: found ? 1 : 0 };
+  }
+
+  // Media: Update downloaded file metadata
+  if (normalized.includes('update media_attachments')) {
+    const [fileName, filePath, mimeType, fileSizeBytes, checksum, id] = params;
+    const found = mockStore.mediaAttachments.find(ma => ma.id === id);
+    if (found) {
+      if (fileName) found.file_name = fileName;
+      if (filePath) found.file_path = filePath;
+      if (mimeType) found.mime_type = mimeType;
+      if (fileSizeBytes !== undefined && fileSizeBytes !== null) found.file_size_bytes = fileSizeBytes;
+      if (checksum) found.checksum = checksum;
+      return { rows: [{ ...found }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
   }
 
   // Media: Find by ID

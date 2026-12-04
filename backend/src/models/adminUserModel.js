@@ -48,6 +48,38 @@ class AdminUserModel {
   }
 
   /**
+   * Update password hash for an admin user
+   * @param {number|string} id
+   * @param {string} newPasswordHash
+   */
+  static async updatePassword(id, newPasswordHash) {
+    const queryText = `
+      UPDATE admin_users
+      SET password_hash = $1, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $2
+      RETURNING id, username, updated_at;
+    `;
+    const result = await db.query(queryText, [newPasswordHash, id]);
+    return result.rows[0] || null;
+  }
+
+  /**
+   * Find admin user by ID including password hash (for password verification on rotation)
+   * @param {number|string} id
+   * @returns {Promise<Object|null>}
+   */
+  static async findByIdWithPassword(id) {
+    const queryText = `
+      SELECT id, username, password_hash, email, full_name, role, is_active
+      FROM admin_users
+      WHERE id = $1 AND is_active = true
+      LIMIT 1;
+    `;
+    const result = await db.query(queryText, [id]);
+    return result.rows[0] || null;
+  }
+
+  /**
    * Count total admin accounts (to enforce single admin constraint)
    * @returns {Promise<number>}
    */

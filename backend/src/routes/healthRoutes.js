@@ -43,6 +43,7 @@ router.get('/health', async (req, res) => {
 
   const isHealthy = dbConnected && schemaStatus.verified;
   const isProduction = config.env === 'production';
+  const securityIssues = config.validateProductionConfig();
 
   const healthData = {
     status: isHealthy ? 'ok' : isProduction ? 'degraded' : 'ok',
@@ -51,6 +52,10 @@ router.get('/health', async (req, res) => {
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
     environment: config.env,
+    security: {
+      productionConfigReady: securityIssues.length === 0,
+      warningsCount: securityIssues.length,
+    },
     whatsappProvider: {
       active: provider.name,
       isDemo: provider.isDemo,

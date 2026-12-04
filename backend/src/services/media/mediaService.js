@@ -149,6 +149,53 @@ class MediaService {
   }
 
   /**
+   * Persist downloaded buffer for an already-registered pending media_attachments row
+   * @param {string} mediaId
+   * @param {Buffer} buffer
+   * @param {string} originalName
+   * @param {string} mimeType
+   * @returns {Promise<Object|null>}
+   */
+  static async saveBufferForExistingRecord(mediaId, buffer, originalName, mimeType) {
+    if (!mediaId || !Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_FILE_SIZE_BYTES) {
+      return null;
+    }
+
+    const cleanMime = mimeType ? mimeType.trim().toLowerCase() : 'application/octet-stream';
+    if (!this.isAllowedMimeType(cleanMime)) {
+      return null;
+    }
+
+    const checksum = crypto.createHash('sha256').update(buffer).digest('hex');
+    const existing = await MediaModel.findByChecksum(checksum);
+    if (existing && existing.file_path && !existing.file_path.startsWith('pending_')) {
+      const existingFullPath = this.getStoragePath(existing.file_path);
+      if (fs.existsSync(existingFullPath)) {
+        return MediaModel.updateDownloadedFile(mediaId, {
+          fileName: path.basename(originalName || existing.file_name),
+          filePath: existing.file_path,
+          mimeType: cleanMime,
+          fileSizeBytes: buffer.length,
+          checksum,
+        });
+      }
+    }
+
+    const ext = path.extname(originalName || '').toLowerCase() || '';
+    const safeName = `media_${Date.now()}_${crypto.randomUUID()}${ext}`;
+    const filePath = this.getStoragePath(safeName);
+    await fs.promises.writeFile(filePath, buffer);
+
+    return MediaModel.updateDownloadedFile(mediaId, {
+      fileName: path.basename(originalName || safeName),
+      filePath: safeName,
+      mimeType: cleanMime,
+      fileSizeBytes: buffer.length,
+      checksum,
+    });
+  }
+
+  /**
    * Retrieve media record and file stream for an authenticated request
    * @param {string} mediaId
    * @returns {Promise<{ record: Object, fullPath: string }|null>}

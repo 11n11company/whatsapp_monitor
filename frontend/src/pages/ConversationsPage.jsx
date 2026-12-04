@@ -21,6 +21,7 @@ import {
   Users,
   X,
   ChevronLeft,
+  Download,
 } from 'lucide-react';
 import { salespersonsAPI, customersAPI, conversationsAPI, whatsappAPI } from '../services/api';
 import MessageBubble from '../components/chat/MessageBubble';
@@ -54,6 +55,7 @@ export default function ConversationsPage() {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [messagePagination, setMessagePagination] = useState({ total: 0, page: 1, limit: 20, totalPages: 1 });
+  const [sseStatus, setSseStatus] = useState('connecting');
   const [error, setError] = useState(null);
 
   // UI Panels state for Desktop
@@ -318,6 +320,7 @@ export default function ConversationsPage() {
 
         eventSource.onopen = () => {
           reconnectAttempts = 0;
+          if (isMounted) setSseStatus('connected');
         };
 
         eventSource.onmessage = (event) => {
@@ -416,6 +419,7 @@ export default function ConversationsPage() {
         };
 
         eventSource.onerror = () => {
+          if (isMounted) setSseStatus('reconnecting');
           if (eventSource) {
             eventSource.close();
             eventSource = null;
@@ -454,6 +458,34 @@ export default function ConversationsPage() {
     () => messages.filter((m) => Boolean(m.media_id)),
     [messages]
   );
+
+  // Read-only CSV transcript export for loaded conversation messages
+  const handleExportTranscript = () => {
+    if (!activeCustomer || messages.length === 0) return;
+    const escapeCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const rows = [
+      ['Timestamp', 'Direction', 'Sender', 'Type', 'Message'],
+      ...messages.map((m) => [
+        m.message_timestamp ? new Date(m.message_timestamp).toISOString() : '',
+        m.direction || '',
+        m.direction === 'outgoing'
+          ? selectedSalesperson?.name || 'Salesperson'
+          : m.participant_name || getCustomerDisplayName(activeCustomer),
+        m.message_type || 'text',
+        m.message_text || '',
+      ]),
+    ];
+    const csv = rows.map((r) => r.map(escapeCsv).join(',')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `chat_${getCustomerDisplayName(activeCustomer).replace(/[^a-z0-9_-]/gi, '_')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(url);
+  };
 
   // Helper for customer display name
   const getCustomerDisplayName = (c) => {
@@ -905,10 +937,32 @@ export default function ConversationsPage() {
             </div>
 
             <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-              <span className="hidden sm:inline-flex items-center gap-1.5 text-[10px] uppercase font-bold text-emerald-800 bg-emerald-100 px-2.5 py-1 rounded-full border border-emerald-200">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
-                Live Updates
+              <span
+                className={`hidden sm:inline-flex items-center gap-1.5 text-[10px] uppercase font-bold px-2.5 py-1 rounded-full border ${
+                  sseStatus === 'connected'
+                    ? 'text-emerald-800 bg-emerald-100 border-emerald-200'
+                    : 'text-amber-800 bg-amber-100 border-amber-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    sseStatus === 'connected' ? 'bg-emerald-600 animate-pulse' : 'bg-amber-600'
+                  }`}
+                />
+                {sseStatus === 'connected' ? 'Live Updates' : 'Reconnecting'}
               </span>
+
+              {activeCustomer && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportTranscript}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 hover:bg-gray-100 text-[11px] font-semibold transition-colors cursor-pointer min-h-[36px]"
+                  title="Export loaded conversation to CSV"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#075E54]" />
+                  <span className="hidden md:inline">Export CSV</span>
+                </button>
+              )}
 
               {/* Mobile Info Button (Opens Customer Details Drawer on Mobile) */}
               {activeCustomer && (

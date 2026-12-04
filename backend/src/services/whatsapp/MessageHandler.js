@@ -161,7 +161,7 @@ class MessageHandler {
 
         // Persist message with retry resilience against transient database hiccups
         try {
-          const persisted = await this.persistMessageWithRetry(context, normalized, msg);
+          const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
           if (persisted) {
             results.push(persisted);
 
@@ -319,11 +319,11 @@ class MessageHandler {
    * @param {number} [maxRetries=3]
    * @returns {Promise<Object|null>}
    */
-  static async persistMessageWithRetry(context, normalized, rawMsg = null, maxRetries = 3) {
+  static async persistMessageWithRetry(context, normalized, rawMsg = null, maxRetries = 3, options = {}) {
     let attempt = 0;
     while (attempt < maxRetries) {
       try {
-        return await this.persistMessage(context, normalized, rawMsg);
+        return await this.persistMessage(context, normalized, rawMsg, options);
       } catch (err) {
         attempt++;
         if (attempt >= maxRetries) {
@@ -343,7 +343,7 @@ class MessageHandler {
    * @param {Object} [rawMsg]
    * @returns {Promise<Object|null>}
    */
-  static async persistMessage(context, normalized, rawMsg = null) {
+  static async persistMessage(context, normalized, rawMsg = null, { isLive = true } = {}) {
     const { salespersonId, socket } = context;
     const {
       remoteJid,
@@ -462,7 +462,7 @@ class MessageHandler {
             (mediaPayload.url || mediaPayload.directPath)
           );
 
-          if (canDownloadRealMedia) {
+          if (canDownloadRealMedia && isLive) {
             const buffer = await MediaService.downloadBaileysMedia(rawMsg, socket);
             if (Buffer.isBuffer(buffer) && buffer.length > 0) {
               mediaRecord = await MediaService.savePrivateMedia(buffer, fileName, mimeType);
@@ -476,6 +476,21 @@ class MessageHandler {
               mimeType,
               fileSizeBytes,
             });
+
+            // For historical syncs, download media asynchronously in the background so batches stay fast
+            if (canDownloadRealMedia && !isLive && mediaRecord?.id) {
+              const targetMediaId = mediaRecord.id;
+              setImmediate(async () => {
+                try {
+                  const buffer = await MediaService.downloadBaileysMedia(rawMsg, socket);
+                  if (Buffer.isBuffer(buffer) && buffer.length > 0) {
+                    await MediaService.saveBufferForExistingRecord(targetMediaId, buffer, fileName, mimeType);
+                  }
+                } catch {
+                  // Expired or unavailable historical media safely retains metadata
+                }
+              });
+            }
           }
 
           if (mediaRecord) {

@@ -6,6 +6,13 @@ const API_BASE_URL =
     ? 'https://whatsappmonitor-production.up.railway.app/api'
     : '/api');
 
+// Use direct backend origin for long-lived EventSource SSE connections in production to avoid proxy timeouts
+const SSE_BASE_URL =
+  import.meta.env.VITE_SSE_BASE_URL ||
+  (import.meta.env.PROD
+    ? 'https://whatsappmonitor-production.up.railway.app/api'
+    : API_BASE_URL);
+
 const api = axios.create({
   baseURL: API_BASE_URL,
   headers: {
@@ -62,6 +69,10 @@ export const authAPI = {
       localStorage.removeItem('wm_auth_token');
       localStorage.removeItem('wm_user_data');
     }
+  },
+  changePassword: async ({ currentPassword, newPassword }) => {
+    const res = await api.post('/auth/change-password', { currentPassword, newPassword });
+    return res.data;
   },
 };
 
@@ -127,10 +138,10 @@ export const whatsappAPI = {
   },
   getLiveStreamUrl: (ticket = null) => {
     if (ticket) {
-      return `${API_BASE_URL}/whatsapp/live-stream?ticket=${encodeURIComponent(ticket)}`;
+      return `${SSE_BASE_URL}/whatsapp/live-stream?ticket=${encodeURIComponent(ticket)}`;
     }
     // Fallback if ticket not supplied
-    return `${API_BASE_URL}/whatsapp/live-stream`;
+    return `${SSE_BASE_URL}/whatsapp/live-stream`;
   },
 };
 

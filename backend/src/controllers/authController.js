@@ -108,9 +108,67 @@ async function logout(req, res, next) {
   }
 }
 
+/**
+ * Change Authenticated Admin Password
+ * POST /api/auth/change-password
+ */
+async function changePassword(req, res, next) {
+  try {
+    const { currentPassword, newPassword } = req.body;
+
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Current password is required.',
+      });
+    }
+
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 10) {
+      return res.status(400).json({
+        success: false,
+        message: 'New password must be at least 10 characters long.',
+      });
+    }
+
+    if (currentPassword === newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'New password must be different from your current password.',
+      });
+    }
+
+    const admin = await AdminUserModel.findByIdWithPassword(req.user.id);
+    if (!admin) {
+      return res.status(404).json({
+        success: false,
+        message: 'Admin account not found.',
+      });
+    }
+
+    const isMatch = await AdminUserModel.verifyPassword(currentPassword, admin.password_hash);
+    if (!isMatch) {
+      return res.status(401).json({
+        success: false,
+        message: 'Current password is incorrect.',
+      });
+    }
+
+    const newHash = await AdminUserModel.hashPassword(newPassword, 12);
+    await AdminUserModel.updatePassword(admin.id, newHash);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Administrator password updated successfully.',
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 module.exports = {
   login,
   getMe,
   logout,
+  changePassword,
 };
 
