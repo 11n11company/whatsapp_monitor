@@ -23,7 +23,7 @@ import {
   ChevronLeft,
   Download,
 } from 'lucide-react';
-import { salespersonsAPI, customersAPI, conversationsAPI, whatsappAPI } from '../services/api';
+import { salespersonsAPI, customersAPI, conversationsAPI, whatsappAPI, isSalespersonUnavailable } from '../services/api';
 import { sseManager } from '../services/sseManager';
 import MessageBubble from '../components/chat/MessageBubble';
 import MediaViewerModal from '../components/chat/MediaViewerModal';
@@ -74,6 +74,7 @@ export default function ConversationsPage() {
 
   // Synchronized refs for stable SSE event subscriptions without reconnect thrashing
   const selectedSalespersonIdRef = useRef(selectedSalespersonId);
+  const reconcileTimerRef = useRef(null);
   const activeConversationIdRef = useRef(activeConversationId);
   const activeCustomerIdRef = useRef(activeCustomerId);
 
@@ -124,7 +125,7 @@ export default function ConversationsPage() {
 
   const fetchCustomersList = useCallback(
     async (signal = null, { autoSelectDesktop = false } = {}) => {
-      if (!selectedSalespersonId) {
+      if (!selectedSalespersonId || isSalespersonUnavailable(selectedSalespersonId)) {
         setCustomers([]);
         return;
       }
@@ -189,7 +190,7 @@ export default function ConversationsPage() {
 
   // Fetch salesperson status & sync telemetry
   const fetchStatus = useCallback((signal = null) => {
-    if (!selectedSalespersonId) return;
+    if (!selectedSalespersonId || isSalespersonUnavailable(selectedSalespersonId)) return;
     whatsappAPI
       .getStatus(selectedSalespersonId, signal ? { signal } : {})
       .then((res) => {
@@ -490,11 +491,16 @@ export default function ConversationsPage() {
       }
 
       if (data.type === 'reconcile_needed') {
-        fetchStatus();
-        fetchCustomersList();
-        if (activeConversationIdRef.current) {
-          fetchMessages();
-        }
+        // Coalesce bursts (visibility + reconnect + online) into one refresh
+        if (reconcileTimerRef.current) return;
+        reconcileTimerRef.current = setTimeout(() => {
+          reconcileTimerRef.current = null;
+          fetchStatus();
+          fetchCustomersList();
+          if (activeConversationIdRef.current) {
+            fetchMessages();
+          }
+        }, 800);
       }
     });
 
@@ -505,6 +511,10 @@ export default function ConversationsPage() {
     return () => {
       unsubSSE();
       unsubStatus();
+      if (reconcileTimerRef.current) {
+        clearTimeout(reconcileTimerRef.current);
+        reconcileTimerRef.current = null;
+      }
     };
   }, [fetchStatus, fetchCustomersList, fetchMessages]);
 

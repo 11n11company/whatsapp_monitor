@@ -2077,8 +2077,10 @@ class MessageHandler {
     let durableQueueStats = null;
     let durableMediaStats = null;
     if (db.getStatus().connected && salespersonId) {
-      durableQueueStats = await HistorySyncJobModel.getQueueStats(salespersonId).catch(() => null);
-      durableMediaStats = await MediaDownloadJobModel.getPendingStats(salespersonId).catch(() => null);
+      // One round trip for both stat sets (was two sequential queries)
+      const combinedStats = await HistorySyncJobModel.getQueueAndMediaStats(salespersonId).catch(() => null);
+      durableQueueStats = combinedStats?.queue || null;
+      durableMediaStats = combinedStats?.media || null;
     }
 
     const pendingJobsCount = durableQueueStats ? (durableQueueStats.pendingJobs + durableQueueStats.processingJobs + durableQueueStats.retryWaitJobs) : 0;

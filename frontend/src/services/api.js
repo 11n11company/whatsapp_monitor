@@ -31,6 +31,25 @@ const apiMetrics = {
   mediaTicketCacheHits: 0,
 };
 
+// Salesperson IDs the server reported as missing/deleted. Requests for them are not repeated.
+const unavailableSalespersonIds = new Set();
+const SALESPERSON_SCOPED_PATH_RE = /\/(salespersons|whatsapp)\//;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+// Only URLs whose LAST path segment is the salesperson id count (e.g. /whatsapp/status/:id).
+// Nested resources such as /salespersons/:id/customers/:cid return 404 for a missing customer,
+// which must not mark the salesperson as unavailable.
+function salespersonIdFromUrl(url) {
+  if (!url || !SALESPERSON_SCOPED_PATH_RE.test(url)) return null;
+  const path = url.split('?')[0].replace(/\/+$/, '');
+  const last = path.slice(path.lastIndexOf('/') + 1);
+  return UUID_RE.test(last) && last.length === 36 ? last.toLowerCase() : null;
+}
+
+export function isSalespersonUnavailable(id) {
+  return Boolean(id) && unavailableSalespersonIds.has(String(id).toLowerCase());
+}
+
 export function getApiMetrics() {
   return { ...apiMetrics };
 }
@@ -38,6 +57,7 @@ export function getApiMetrics() {
 export function clearPrivateClientCaches() {
   inFlightGets.clear();
   mediaTicketCache.clear();
+  unavailableSalespersonIds.clear();
   if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
     try {
       navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_PRIVATE_CACHES' });
@@ -89,6 +109,14 @@ api.interceptors.request.use(
     if (token) {
       config.headers['Authorization'] = `Bearer ${token}`;
     }
+    // Known-missing salesperson: fail locally as a cancellation (callers already treat it as silent)
+    const spId = salespersonIdFromUrl(config.url);
+    if (spId && unavailableSalespersonIds.has(spId)) {
+      const err = new Error('Salesperson is unavailable.');
+      err.code = 'ERR_CANCELED';
+      apiMetrics.abortedRequests++;
+      return Promise.reject(err);
+    }
     return config;
   },
   (error) => Promise.reject(error)
@@ -100,6 +128,11 @@ api.interceptors.response.use(
   (error) => {
     if (axios.isCancel?.(error) || error?.code === 'ERR_CANCELED') {
       apiMetrics.abortedRequests++;
+    }
+    const status = error?.response?.status;
+    if (status === 404 || status === 410) {
+      const spId = salespersonIdFromUrl(error.config?.url);
+      if (spId) unavailableSalespersonIds.add(spId);
     }
     if (error.response && error.response.status === 401) {
       clearPrivateClientCaches();

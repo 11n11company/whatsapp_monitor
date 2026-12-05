@@ -47,13 +47,12 @@ class SharedSSEManager {
 
     this._onVisibilityChange = () => {
       if (typeof document === 'undefined') return;
-      if (document.visibilityState === 'visible' && localStorage.getItem('wm_auth_token')) {
-        if (this.status !== 'connected') {
-          this.reconnectAttempts = 0;
-          this.connect({ force: true });
-        }
-        this._emitReconcile('visibility');
-      }
+      if (document.visibilityState !== 'visible' || !localStorage.getItem('wm_auth_token')) return;
+      // Healthy stream: nothing to recover, so no reconnect and no refetch storm
+      if (this.status === 'connected') return;
+      this.reconnectAttempts = 0;
+      this.connect({ force: true });
+      this._emitReconcile('visibility');
     };
 
     this._onUnauthorized = () => {
@@ -190,7 +189,8 @@ class SharedSSEManager {
       return;
     }
 
-    if (this.connectPromise && !force) {
+    // A ticket request is already in flight: join it rather than issuing a second ticket
+    if (this.connectPromise) {
       return this.connectPromise;
     }
 

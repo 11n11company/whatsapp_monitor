@@ -13,6 +13,7 @@ const customerRoutes = require('./routes/customerRoutes');
 const conversationRoutes = require('./routes/conversationRoutes');
 const mediaRoutes = require('./routes/mediaRoutes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
+const { redactUrl } = require('./utils/redactUrl');
 
 const app = express();
 
@@ -102,8 +103,18 @@ app.use(express.json({ limit: '10kb' }));
 app.use(express.urlencoded({ extended: true, limit: '10kb' }));
 
 // Request logging (skip during automated test runs)
+// Redacted access log: tickets and tokens in query strings never reach stdout
 if (config.env !== 'test') {
-  app.use(morgan('dev'));
+  app.use(
+    morgan((tokens, req, res) =>
+      [
+        tokens.method(req, res),
+        redactUrl(tokens.url(req, res)),
+        tokens.status(req, res),
+        `${tokens['response-time'](req, res)} ms`,
+      ].join(' ')
+    )
+  );
 }
 
 // API Routes

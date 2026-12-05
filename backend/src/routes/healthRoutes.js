@@ -151,16 +151,10 @@ router.get('/health', async (req, res) => {
     } else {
       healthMetrics.schemaCacheMisses++;
       try {
-        let verification = await Migrator.verifySchema();
+        // GET is read-only: a missing schema is reported as unhealthy, never migrated here.
+        // Migrations run only via POST /api/health/migrate (admin) or on server boot.
+        const verification = await Migrator.verifySchema();
         healthMetrics.dbQueriesExecuted += 2;
-        if (!verification.verified) {
-          // Auto-remedy missing schema on live health check
-          console.log('[Health Check] Tables missing. Triggering automated schema migration...');
-          await Migrator.runMigrations();
-          await Migrator.seedAdmin();
-          verification = await Migrator.verifySchema();
-          healthMetrics.dbQueriesExecuted += 4;
-        }
         schemaStatus = {
           verified: verification.verified,
           tablesCount: verification.existingTables.length,

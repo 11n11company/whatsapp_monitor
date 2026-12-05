@@ -4,6 +4,7 @@ import Sidebar from './Sidebar';
 import PWAInstallBanner from '../common/PWAInstallBanner';
 import { Menu } from 'lucide-react';
 import { healthAPI } from '../../services/api';
+import { sseManager } from '../../services/sseManager';
 import { useAuth } from '../../context/AuthContext';
 
 export default function DashboardLayout() {
@@ -24,9 +25,8 @@ export default function DashboardLayout() {
       if (abortCtrl) abortCtrl.abort();
       abortCtrl = new AbortController();
       try {
-        const data = isInitial
-          ? await healthAPI.check({ signal: abortCtrl.signal })
-          : await healthAPI.ready({ signal: abortCtrl.signal });
+        // Routine check uses the lightweight readiness probe (one ping + cached schema), not full /health
+        const data = await healthAPI.ready({ signal: abortCtrl.signal });
         if (!mounted) return;
         const ok = data.status === 'ok' || data.status === 'ready';
         setServerStatus(ok ? 'online' : 'warning');
@@ -39,7 +39,8 @@ export default function DashboardLayout() {
     const startPolling = () => {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(() => {
-        if (document.visibilityState === 'visible') {
+        // Live SSE stream already proves the server is reachable: skip redundant polling
+        if (document.visibilityState === 'visible' && sseManager.getStatus() !== 'connected') {
           checkBackend(false);
         }
       }, 45000);

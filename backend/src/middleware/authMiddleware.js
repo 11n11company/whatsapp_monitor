@@ -129,13 +129,12 @@ function createStreamTicket(user) {
  * Accepts:
  *  1. Header: Authorization: Bearer <adminToken>
  *  2. Query ticket: ?ticket=<mediaTicket> (scoped strictly to req.params.mediaId)
- *  3. Backward-compat query token: ?token=<adminToken>
+ * Full admin tokens in the query string are no longer accepted (they leak into logs and history).
  */
 async function verifyMediaTicket(req, res, next) {
   try {
     const authHeader = req.headers['authorization'];
     const ticketParam = req.query?.ticket;
-    const tokenParam = req.query?.token;
     const targetMediaId = req.params.mediaId;
 
     let token = null;
@@ -149,8 +148,6 @@ async function verifyMediaTicket(req, res, next) {
       if (parts.length === 2 && parts[0] === 'Bearer') {
         token = parts[1];
       }
-    } else if (tokenParam) {
-      token = String(tokenParam);
     }
 
     if (!token) {
@@ -223,13 +220,12 @@ async function verifyMediaTicket(req, res, next) {
  * Accepts:
  *  1. Header: Authorization: Bearer <adminToken>
  *  2. Query ticket: ?ticket=<streamTicket> (scope: sse_stream)
- *  3. Backward-compat query token: ?token=<adminToken>
+ * Full admin tokens in the query string are no longer accepted (they leak into logs and history).
  */
 async function verifyStreamTicket(req, res, next) {
   try {
     const authHeader = req.headers['authorization'];
     const ticketParam = req.query?.ticket;
-    const tokenParam = req.query?.token;
 
     let token = null;
 
@@ -240,8 +236,6 @@ async function verifyStreamTicket(req, res, next) {
       if (parts.length === 2 && parts[0] === 'Bearer') {
         token = parts[1];
       }
-    } else if (tokenParam) {
-      token = String(tokenParam);
     }
 
     if (!token) {

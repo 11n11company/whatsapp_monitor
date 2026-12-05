@@ -405,12 +405,21 @@ async function runPhase6Tests() {
     assert('Sets Cache-Control: private', mediaHeaderRes.headers['cache-control'].includes('private'));
     assert('Sets Accept-Ranges: bytes', mediaHeaderRes.headers['accept-ranges'] === 'bytes');
 
-    // 2. Authenticated stream via ?token= query parameter (for HTML5 img/video/audio src)
+    // 2. Authenticated stream via short-lived ?ticket= query parameter (for HTML5 img/video/audio src)
+    const mediaTicketRes = await makeRequest(
+      server,
+      { path: `/api/media/${mediaAttachment.id}/ticket`, method: 'POST', headers: authHeaders }
+    );
     const mediaQueryRes = await makeRequest(
+      server,
+      { path: `/api/media/${mediaAttachment.id}?ticket=${encodeURIComponent(mediaTicketRes.body?.ticket || '')}`, method: 'GET' }
+    );
+    assert('Authenticated GET /api/media/:mediaId?ticket=... returns 200', mediaQueryRes.status === 200);
+    const legacyTokenRes = await makeRequest(
       server,
       { path: `/api/media/${mediaAttachment.id}?token=${token}`, method: 'GET' }
     );
-    assert('Authenticated GET /api/media/:mediaId?token=... returns 200', mediaQueryRes.status === 200);
+    assert('Full admin token in ?token= query is rejected with 401', legacyTokenRes.status === 401);
 
     // 3. Range request streaming (HTTP 206 Partial Content)
     const rangeRes = await makeRequest(
@@ -536,8 +545,16 @@ async function runPhase6Tests() {
     );
     assert('Unauthenticated SSE connection is rejected with 401', unauthSseRes.status === 401);
 
-    // Test live SSE stream with query token
-    const ssePromise = listenToSSE(server, `/api/whatsapp/live-stream?token=${token}`, 2000);
+    // Test live SSE stream with a short-lived stream ticket (no admin token in the URL)
+    const streamTicketRes = await makeRequest(
+      server,
+      { path: '/api/whatsapp/live-stream/ticket', method: 'POST', headers: authHeaders }
+    );
+    const ssePromise = listenToSSE(
+      server,
+      `/api/whatsapp/live-stream?ticket=${encodeURIComponent(streamTicketRes.body?.ticket || '')}`,
+      2000
+    );
 
     // Wait 200ms to allow connection handshake, then emit a real event via event bus
     setTimeout(() => {

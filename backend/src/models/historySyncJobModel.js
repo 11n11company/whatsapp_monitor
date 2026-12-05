@@ -519,12 +519,8 @@ class HistorySyncJobModel {
   /**
    * Get accurate durable job & counter summary for a salesperson or globally.
    */
-  static async getQueueStats(salespersonId = null) {
-    const params = [];
-    const where = salespersonId ? (params.push(salespersonId), 'WHERE salesperson_id = $1') : '';
-    const res = await db.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_jobs,
+  static _queueAggregateSelect() {
+    return `COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_jobs,
          COUNT(*) FILTER (WHERE status = 'processing')::int AS processing_jobs,
          COUNT(*) FILTER (WHERE status = 'retry_wait')::int AS retry_wait_jobs,
          COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_jobs,
@@ -534,12 +530,57 @@ class HistorySyncJobModel {
          COALESCE(SUM(committed_count), 0)::bigint AS committed_messages,
          COALESCE(SUM(duplicate_count), 0)::bigint AS duplicate_messages,
          COALESCE(SUM(failed_count), 0)::bigint AS failed_messages,
-         COALESCE(SUM(payload_size_bytes) FILTER (WHERE status IN ('pending', 'processing', 'retry_wait')), 0)::bigint AS active_bytes
+         COALESCE(SUM(payload_size_bytes) FILTER (WHERE status IN ('pending', 'processing', 'retry_wait')), 0)::bigint AS active_bytes`;
+  }
+
+  static async getQueueStats(salespersonId = null) {
+    const params = [];
+    const where = salespersonId ? (params.push(salespersonId), 'WHERE salesperson_id = $1') : '';
+    const res = await db.query(
+      `SELECT ${this._queueAggregateSelect()}
        FROM history_sync_jobs
        ${where};`,
       params
     );
+    return this._mapQueueStatsRow(res.rows[0] || {});
+  }
+
+  /**
+   * Queue stats and pending-media stats in ONE round trip (completion path).
+   * @returns {Promise<{ queue: Object, media: { pendingMedia: number, completedMedia: number, failedOrExpiredMedia: number } }>}
+   */
+  static async getQueueAndMediaStats(salespersonId = null) {
+    const params = [];
+    const where = salespersonId ? (params.push(salespersonId), 'WHERE salesperson_id = $1') : '';
+    const res = await db.query(
+      `WITH q AS (
+         SELECT ${this._queueAggregateSelect()}
+         FROM history_sync_jobs
+         ${where}
+       ), m AS (
+         SELECT
+           COUNT(*) FILTER (WHERE status IN ('pending', 'processing', 'retry_wait'))::int AS pending_media,
+           COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_media,
+           COUNT(*) FILTER (WHERE status IN ('failed', 'expired'))::int AS failed_or_expired_media
+         FROM media_download_jobs
+         ${where}
+       )
+       SELECT q.*, m.pending_media, m.completed_media, m.failed_or_expired_media
+       FROM q CROSS JOIN m;`,
+      params
+    );
     const r = res.rows[0] || {};
+    return {
+      queue: this._mapQueueStatsRow(r),
+      media: {
+        pendingMedia: Number(r.pending_media || 0),
+        completedMedia: Number(r.completed_media || 0),
+        failedOrExpiredMedia: Number(r.failed_or_expired_media || 0),
+      },
+    };
+  }
+
+  static _mapQueueStatsRow(r) {
     return {
       pendingJobs: Number(r.pending_jobs || 0),
       processingJobs: Number(r.processing_jobs || 0),
