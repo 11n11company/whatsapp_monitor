@@ -360,6 +360,16 @@ function identityDiagnostic(event, fields = {}) {
  * - several distinct candidate rows     -> ambiguous: caller must not create another row
  * - no match                            -> null (caller creates the row)
  */
+/**
+ * Name for a group participant from data we already verified (customer row or contact hint).
+ * Never returns a raw JID or a phone number; returns null when no real name is known.
+ */
+function knownParticipantName(participantJid, { row = null, hint = null } = {}) {
+  if (!participantJid) return null;
+  const raw = row?.display_name || hint?.displayName || null;
+  return CustomerModel.sanitizeDisplayName(raw, extractCleanPhone(participantJid), participantJid);
+}
+
 async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }) {
   const matches = await CustomerModel.findIdentityMatches(salespersonId, {
     whatsappId: jid,
@@ -887,7 +897,8 @@ class MessageHandler {
       messageText: text,
       mediaId,
       participantJid,
-      participantName,
+      // Group sender without pushName: fall back to a verified contact name (never a JID/phone)
+      participantName: participantName || (isGroup ? knownParticipantName(participantJid, { hint: cachedSession.contactsByJid.get(participantJid) }) : null),
       messageTimestamp: timestamp,
     });
 
@@ -1527,6 +1538,70 @@ class MessageHandler {
    * Direct / compatibility entry point for historical sync processing.
    * Compacts raw payload first, then runs the bounded batch pipeline.
    */
+  /**
+   * Fill MISSING display names for existing individual customers from history/contact metadata.
+   * Never creates rows, never replaces a valid name, never invents a name (sanitizer rejects JIDs/phones).
+   */
+  static async _fillNamesFromHistoryContacts(salespersonId, contactsByJid, sessionState) {
+    if (!db.getStatus().connected) return;
+    if (!sessionState.nameReconciledKeys) sessionState.nameReconciledKeys = new Set();
+
+    const candidates = [];
+    let withoutName = 0;
+    for (const c of contactsByJid.values()) {
+      if (c.isGroup) continue;
+      if (!c.displayName) {
+        withoutName++;
+        continue;
+      }
+      const key = `${c.jid}|${c.displayName}`;
+      if (sessionState.nameReconciledKeys.has(key)) continue;
+      candidates.push({ key, jid: c.jid, lidJid: c.lidJid, cleanPhone: c.cleanPhone, displayName: c.displayName });
+    }
+    if (candidates.length === 0) return;
+
+    const identities = await CustomerModel.findByIdentitiesBatch(salespersonId, {
+      whatsappIds: candidates.map((c) => c.jid),
+      lidJids: candidates.map((c) => c.lidJid).filter(Boolean),
+      phoneNumbers: candidates.map((c) => c.cleanPhone).filter(Boolean),
+    });
+
+    const updates = new Map();
+    let unmatched = 0;
+    for (const c of candidates) {
+      const row =
+        identities.byWhatsappId.get(c.jid) ||
+        (c.lidJid ? identities.byLidJid.get(c.lidJid) : null) ||
+        (c.cleanPhone ? identities.byPhone.get(c.cleanPhone) : null);
+      if (!row || row.contact_type === 'group') {
+        unmatched++;
+        continue;
+      }
+      if (!updates.has(row.id)) {
+        updates.set(row.id, { customerId: row.id, displayName: c.displayName, phoneNumber: c.cleanPhone || row.phone_number });
+      }
+      boundedSetAdd(sessionState.nameReconciledKeys, c.key);
+    }
+
+    const filled = updates.size > 0 ? await CustomerModel.fillMissingDisplayNamesBatch(salespersonId, [...updates.values()]) : [];
+    for (const row of filled) {
+      messageEvents.emit('customer:updated', {
+        type: 'customer_updated',
+        salespersonId,
+        customerId: row.id,
+        data: row,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    identityDiagnostic('history_contact_names', {
+      contactsWithName: candidates.length,
+      contactsWithoutName: withoutName,
+      unmatchedContacts: unmatched,
+      customersFilled: filled.length,
+    });
+  }
+
   static async processBackgroundHistorySync(context, historyData, options = {}) {
     const compacted = historyData?._compacted
       ? historyData
@@ -1846,6 +1921,16 @@ class MessageHandler {
       if (metadataUpserts.length > 0) {
         dbOpCounter.inc();
         await CustomerModel.upsertBatch(salespersonId, metadataUpserts);
+      }
+    }
+
+    // Fill missing names of EXISTING customers from this chunk's contacts (any chunk, not only message-less ones).
+    // Bounded: one identity lookup + one guarded UPDATE; contacts already reconciled in this session are skipped.
+    if (contactsByJid.size > 0) {
+      try {
+        await this._fillNamesFromHistoryContacts(salespersonId, contactsByJid, sessionState);
+      } catch (err) {
+        identityDiagnostic('history_contact_names_failed', { code: err.code || 'unknown' });
       }
     }
 
@@ -2386,11 +2471,13 @@ class MessageHandler {
       const unresolvedLids = [];
       const batchLidMappings = [];
       const batchWaIds = new Set();
+      const batchParticipantJids = new Set(); // lookup-only: participant names, no customer rows created
       const batchPhones = new Set();
 
       for (const { normalized } of newItems) {
         const rJid = normalized.remoteJid;
         batchWaIds.add(rJid);
+        if (normalized.isGroup && normalized.participantJid) batchParticipantJids.add(normalized.participantJid);
         if (normalized.customerPhone) batchPhones.add(normalized.customerPhone);
         if (normalized.isLid) {
           const cachedPn = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid);
@@ -2426,7 +2513,7 @@ class MessageHandler {
       const existingIdentities = await CustomerModel.findByIdentitiesBatch(
         salespersonId,
         {
-          whatsappIds: Array.from(batchWaIds),
+          whatsappIds: Array.from(new Set([...batchWaIds, ...batchParticipantJids])),
           lidJids: Array.from(batchWaIds).filter((j) => j.endsWith('@lid')),
           phoneNumbers: Array.from(batchPhones),
         },
@@ -2538,7 +2625,12 @@ class MessageHandler {
           messageText: normalized.text,
           mediaId: mediaInfo?.mediaId || null,
           participantJid: normalized.participantJid,
-          participantName: normalized.participantName,
+          participantName: normalized.participantName || (normalized.isGroup
+            ? knownParticipantName(normalized.participantJid, {
+                row: existingIdentities.byWhatsappId.get(normalized.participantJid),
+                hint: contactsByJid.get(normalized.participantJid),
+              })
+            : null),
           messageTimestamp: normalized.timestamp,
         });
         metaByWaMsgId.set(normalized.messageId, { normalized, customer: cust, conversation: conv, mediaInfo });

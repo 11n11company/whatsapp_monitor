@@ -484,6 +484,51 @@ class CustomerModel {
   }
 
   /**
+   * Bulk fill MISSING display names (one UPDATE, no inserts). Only rows whose name is NULL, blank,
+   * equal to the phone number, or a raw JID are touched; valid existing names are never replaced.
+   * @param {string} salespersonId
+   * @param {Array<{customerId: string, displayName: string, phoneNumber?: string}>} entries
+   * @param {Object|null} [client]
+   * @returns {Promise<Array<Object>>} updated rows
+   */
+  static async fillMissingDisplayNamesBatch(salespersonId, entries = [], client = null) {
+    const ids = [];
+    const names = [];
+    const seen = new Set();
+    for (const e of entries) {
+      const cleanName = sanitizeDisplayName(e?.displayName, e?.phoneNumber || null);
+      if (!e?.customerId || !cleanName || seen.has(e.customerId)) continue;
+      seen.add(e.customerId);
+      ids.push(e.customerId);
+      names.push(cleanName.slice(0, 255));
+    }
+    if (ids.length === 0) return [];
+
+    const { rows } = await db.query(
+      `UPDATE customers AS c
+         SET display_name = v.display_name,
+             last_contact_update = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         FROM UNNEST($2::uuid[], $3::varchar[]) AS v(id, display_name)
+       WHERE c.id = v.id
+         AND c.salesperson_id = $1::uuid
+         AND c.contact_type <> 'group'
+         AND (
+           c.display_name IS NULL
+           OR TRIM(c.display_name) = ''
+           OR c.display_name = c.phone_number
+           OR c.display_name LIKE '%@%'
+         )
+       RETURNING c.id, c.salesperson_id, c.whatsapp_id, c.phone_number, c.display_name,
+                 c.contact_type, c.group_subject, c.lid_jid, c.profile_picture_url,
+                 c.last_contact_update, c.created_at, c.updated_at;`,
+      [salespersonId, ids, names],
+      client
+    );
+    return rows;
+  }
+
+  /**
    * Store or update a WhatsApp LID to Phone JID mapping
    * @param {string} salespersonId
    * @param {string} lidJid
