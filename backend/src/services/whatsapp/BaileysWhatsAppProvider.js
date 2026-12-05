@@ -797,7 +797,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       socketGeneration: 0,
       accountEpoch,
       leaseExpiresAtMs: initialLeaseExpiresAtMs,
-      stateVersion: 0,
+      // Seed from the per-salesperson DB sync queue: a replacement session must never number its
+      // writes below the version already queued, or scheduleDatabaseStateSync drops them as stale.
+      stateVersion: this.dbSyncQueues.get(salespersonId)?.latestVersion || 0,
       status: hasPairedCreds ? 'Connecting' : 'Initializing',
       syncStatus: hasPairedCreds ? 'Initial sync pending' : 'Waiting for device pairing',
       syncProgress: {
