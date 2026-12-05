@@ -9,7 +9,9 @@
  * 3. Bypasses all non-GET requests and authenticated endpoints natively to network.
  */
 
-const CACHE_NAME = 'wam-app-shell-v2';
+// Bump on every shell-caching change: activate deletes all other caches, dropping any stale shell.
+// Only the app shell lives here; auth tokens and API data are never cached.
+const CACHE_NAME = 'wam-app-shell-v3';
 
 // Static application shell assets to pre-cache
 const PRECACHE_ASSETS = [

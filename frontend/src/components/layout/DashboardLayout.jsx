@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Outlet } from 'react-router-dom';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import PWAInstallBanner from '../common/PWAInstallBanner';
 import { Menu } from 'lucide-react';
@@ -11,6 +11,17 @@ export default function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [serverStatus, setServerStatus] = useState('checking');
   const { user } = useAuth();
+  const location = useLocation();
+  // Conversations is a full-height workspace on mobile/tablet: the page never scrolls, its panels do
+  const isWorkspace = location.pathname.startsWith('/conversations');
+  const openSidebar = useCallback(() => setSidebarOpen(true), []);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+
+  useEffect(() => {
+    if (!isWorkspace) return undefined;
+    document.documentElement.classList.add('app-workspace-lock');
+    return () => document.documentElement.classList.remove('app-workspace-lock');
+  }, [isWorkspace]);
 
   useEffect(() => {
     let mounted = true;
@@ -73,20 +84,24 @@ export default function DashboardLayout() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-[#F0F2F5] flex flex-col antialiased selection:bg-emerald-200">
+    <div className={`min-h-screen bg-[#F0F2F5] flex flex-col antialiased selection:bg-emerald-200 ${isWorkspace ? 'app-workspace' : ''}`}>
       {/* PWA Smart Install Banner */}
       <PWAInstallBanner />
 
       {/* Sidebar */}
-      <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      <Sidebar isOpen={sidebarOpen} onClose={closeSidebar} />
 
       {/* Main Content Area */}
-      <div className="lg:pl-64 flex flex-col flex-1 min-w-0">
-        {/* Top Header */}
-        <header className="sticky top-0 z-30 h-16 bg-white border-b border-gray-200 px-3 sm:px-6 flex items-center justify-between shadow-2xs">
+      <div className={`lg:pl-64 flex flex-col flex-1 min-w-0 ${isWorkspace ? 'min-h-0' : ''}`}>
+        {/* Top Header (safe-area top inset is applied here, once). On mobile conversations the page renders its own compact header */}
+        <header
+          className={`sticky top-0 z-30 h-[calc(4rem+env(safe-area-inset-top,0px))] pt-[env(safe-area-inset-top,0px)] bg-white border-b border-gray-200 px-3 sm:px-6 flex items-center justify-between shadow-2xs ${
+            isWorkspace ? 'max-lg:hidden' : ''
+          }`}
+        >
           <div className="flex items-center gap-2 sm:gap-3">
             <button
-              onClick={() => setSidebarOpen(true)}
+              onClick={openSidebar}
               className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-gray-600 hover:bg-gray-100 active:bg-gray-200 transition-colors cursor-pointer"
               aria-label="Open navigation menu"
             >
@@ -129,8 +144,12 @@ export default function DashboardLayout() {
         </header>
 
         {/* Page Content Container */}
-        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]">
-          <Outlet />
+        <main
+          className={`flex-1 p-3.5 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] ${
+            isWorkspace ? 'app-workspace-main flex flex-col' : ''
+          }`}
+        >
+          <Outlet context={{ openSidebar }} />
         </main>
       </div>
     </div>

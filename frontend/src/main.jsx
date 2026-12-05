@@ -6,26 +6,29 @@ import './index.css';
 
 // Register PWA Service Worker
 if ('serviceWorker' in navigator) {
+  // A new worker takes control only after a deployment. Reload once so the page runs the new shell
+  // instead of stale JS in memory. The first install (no previous controller) does not reload.
+  // Reloading keeps localStorage, so auth and the WhatsApp session state are untouched.
+  let hadController = Boolean(navigator.serviceWorker.controller);
+  let reloadingForUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
+    if (reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    window.location.reload();
+  });
+
   window.addEventListener('load', () => {
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
-        // Check for updates
-        reg.onupdatefound = () => {
-          const installingWorker = reg.installing;
-          if (installingWorker) {
-            installingWorker.onstatechange = () => {
-              if (installingWorker.state === 'installed') {
-                if (navigator.serviceWorker.controller) {
-                  // New update available
-                  console.info('[PWA] New version available.');
-                } else {
-                  console.info('[PWA] Content cached for offline use.');
-                }
-              }
-            };
-          }
-        };
+        // iOS standalone apps rarely re-check sw.js on their own: check whenever the app comes back to the foreground
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        });
       })
       .catch((err) => {
         console.warn('[PWA] Service worker registration failed:', err);

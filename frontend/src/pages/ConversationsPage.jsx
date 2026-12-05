@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, useOutletContext } from 'react-router-dom';
 import {
   MessageSquare,
   Lock,
@@ -22,6 +22,7 @@ import {
   X,
   ChevronLeft,
   Download,
+  Menu,
 } from 'lucide-react';
 import { salespersonsAPI, customersAPI, conversationsAPI, whatsappAPI, isSalespersonUnavailable } from '../services/api';
 import { sseManager } from '../services/sseManager';
@@ -30,6 +31,7 @@ import MediaViewerModal from '../components/chat/MediaViewerModal';
 
 export default function ConversationsPage() {
   const [searchParams] = useSearchParams();
+  const { openSidebar } = useOutletContext() || {};
   const initialConvId = searchParams.get('conversationId');
   const initialSpId = searchParams.get('salespersonId');
 
@@ -722,12 +724,20 @@ export default function ConversationsPage() {
   };
 
   return (
-    // Mobile: the page fills the dynamic viewport below the app header so only the panels scroll.
-    <div className="flex flex-col gap-3.5 animate-fadeIn min-w-0 h-[calc(100dvh-4rem-0.875rem-1rem-env(safe-area-inset-bottom,0px))] sm:h-[calc(100dvh-4rem-1.5rem-1rem-env(safe-area-inset-bottom,0px))] lg:h-auto">
-      {/* Top Controls Header (hidden in mobile chat view for full-height reading) */}
-      <div className={`bg-white rounded-xl border border-gray-200/80 p-3.5 sm:p-4 shadow-2xs flex-col md:flex-row md:items-center justify-between gap-3 shrink-0 ${mobileView === 'chat' ? 'hidden lg:flex' : 'flex'}`}>
-        <div className="flex items-center gap-3 min-w-0 flex-1">
-          <div className="p-2.5 rounded-xl bg-[#075E54]/10 text-[#075E54] shrink-0">
+    // Mobile/tablet: the page fills the workspace (see .app-workspace in index.css); only the panels scroll.
+    <div className={`flex flex-col gap-3.5 animate-fadeIn min-w-0 lg:h-auto max-lg:flex-1 max-lg:min-h-0 max-lg:overflow-hidden ${mobileView === 'chat' ? 'max-lg:gap-0 max-lg:p-0' : 'max-lg:p-2.5'}`}>
+      {/* Top Controls Header (mobile: compact bar with menu + rep selector; hidden while chat is open) */}
+      <div className={`bg-white rounded-xl border border-gray-200/80 p-3.5 sm:p-4 shadow-2xs flex-col md:flex-row md:items-center justify-between gap-3 shrink-0 max-lg:p-2.5 max-lg:flex-row max-lg:items-center max-lg:gap-2 ${mobileView === 'chat' ? 'hidden lg:flex' : 'flex'}`}>
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={() => openSidebar && openSidebar()}
+            className="lg:hidden shrink-0 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-gray-700 hover:bg-gray-100 active:bg-gray-200 transition-colors cursor-pointer"
+            aria-label="Open navigation menu"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <div className="p-2.5 rounded-xl bg-[#075E54]/10 text-[#075E54] shrink-0 max-lg:hidden">
             <MessageSquare className="w-5 h-5" />
           </div>
           <div className="min-w-0">
@@ -746,8 +756,8 @@ export default function ConversationsPage() {
         </div>
 
         {/* Global Rep Selector */}
-        <div className="flex items-center gap-2 w-full md:w-auto md:max-w-[260px] min-w-0 shrink-0">
-          <span className="text-xs font-semibold text-gray-500 whitespace-nowrap shrink-0">
+        <div className="flex items-center gap-2 w-full md:w-auto md:max-w-[260px] max-lg:w-auto max-lg:max-w-[60%] min-w-0 shrink-0">
+          <span className="text-xs font-semibold text-gray-500 whitespace-nowrap shrink-0 max-lg:hidden">
             Rep:
           </span>
           <select
@@ -766,7 +776,7 @@ export default function ConversationsPage() {
               setMobileDetailsOpen(false);
             }}
             disabled={loadingSalespersons || salespersons.length === 0}
-            className="w-full md:w-auto max-w-full min-w-0 truncate pl-3 pr-8 py-2 text-xs font-semibold rounded-lg border border-gray-300 bg-white text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#075E54]/30 focus:border-[#075E54] cursor-pointer min-h-[40px] sm:min-h-[36px]"
+            className="w-full md:w-auto max-lg:w-auto max-w-full min-w-0 truncate pl-3 pr-8 py-2 text-xs font-semibold rounded-lg border border-gray-300 bg-white text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#075E54]/30 focus:border-[#075E54] cursor-pointer min-h-[44px] sm:min-h-[36px]"
           >
             {salespersons.map((sp) => (
               <option key={sp.id} value={sp.id}>
@@ -777,9 +787,9 @@ export default function ConversationsPage() {
         </div>
       </div>
 
-      {/* Operational Status & Background Sync Telemetry Bar */}
+      {/* Operational Status & Background Sync Telemetry Bar (desktop only; removed from the mobile workspace) */}
       {selectedSalesperson && (
-        <div className={`bg-emerald-50/60 rounded-xl border border-emerald-200/80 px-3.5 py-2.5 flex-wrap items-center justify-between gap-2.5 text-xs shrink-0 ${mobileView === 'chat' ? 'hidden lg:flex' : 'flex'}`}>
+        <div className="hidden lg:flex bg-emerald-50/60 rounded-xl border border-emerald-200/80 px-3.5 py-2.5 flex-wrap items-center justify-between gap-2.5 text-xs shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-1.5 font-semibold text-gray-800">
               <span
@@ -838,7 +848,7 @@ export default function ConversationsPage() {
       {/* Mobile: Full-width switches between List and Chat         */}
       {/* Desktop (lg:): Three simultaneous side-by-side columns    */}
       {/* ========================================================= */}
-      <div className="relative flex-1 min-h-0 bg-white rounded-2xl border border-gray-200/90 shadow-sm overflow-hidden flex flex-col lg:flex-row lg:flex-none lg:h-[calc(100dvh-220px)] lg:min-h-[520px] lg:max-h-[820px]">
+      <div className={`relative flex-1 min-h-0 bg-white rounded-2xl border border-gray-200/90 shadow-sm overflow-hidden flex flex-col lg:flex-row lg:flex-none lg:h-[calc(100dvh-220px)] lg:min-h-[520px] lg:max-h-[820px] ${mobileView === 'chat' ? 'max-lg:rounded-none max-lg:border-0 max-lg:shadow-none' : ''}`}>
         {/* ========================================================= */}
         {/* SECTION 1: CONVERSATION LIST (Mobile & Desktop)           */}
         {/* ========================================================= */}
