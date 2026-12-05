@@ -29,6 +29,22 @@ import { sseManager } from '../services/sseManager';
 import MessageBubble from '../components/chat/MessageBubble';
 import MediaViewerModal from '../components/chat/MediaViewerModal';
 
+// Newest last-message metadata wins: a stale API response or customer update must never revert a live value
+function keepNewestMessageMeta(incoming, existing) {
+  if (!existing) return incoming;
+  const incomingTs = incoming.last_message_at ? new Date(incoming.last_message_at).getTime() : 0;
+  const existingTs = existing.last_message_at ? new Date(existing.last_message_at).getTime() : 0;
+  if (existingTs <= incomingTs) return incoming;
+  return { ...incoming, last_message_at: existing.last_message_at, last_message_preview: existing.last_message_preview };
+}
+
+// Newest conversation first (customers without a message sink to the bottom)
+function byLatestMessage(a, b) {
+  const ta = a.last_message_at ? new Date(a.last_message_at).getTime() : 0;
+  const tb = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
+  return tb - ta;
+}
+
 export default function ConversationsPage() {
   const [searchParams] = useSearchParams();
   const { openSidebar } = useOutletContext() || {};
@@ -155,7 +171,11 @@ export default function ConversationsPage() {
         if (signal?.aborted) return;
 
         if (res.success && Array.isArray(res.data)) {
-          setCustomers(res.data);
+          // Merge with live state so a response fetched before a live message cannot revert it
+          setCustomers((prev) => {
+            const live = new Map(prev.map((c) => [c.id, c]));
+            return res.data.map((c) => keepNewestMessageMeta(c, live.get(c.id))).sort(byLatestMessage);
+          });
 
           if (initialConvId) {
             const found = res.data.find((c) => c.conversation_id === initialConvId);
@@ -482,7 +502,7 @@ export default function ConversationsPage() {
 
         if (repId && repId === selectedSalespersonIdRef.current && updatedCustomer) {
           setCustomers((prev) =>
-            prev.map((c) => (c.id === updatedCustomer.id ? { ...c, ...updatedCustomer } : c))
+            prev.map((c) => (c.id === updatedCustomer.id ? keepNewestMessageMeta({ ...c, ...updatedCustomer }, c) : c))
           );
 
           if (activeCustomerIdRef.current === updatedCustomer.id) {

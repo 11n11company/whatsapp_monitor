@@ -1282,10 +1282,13 @@ class MessageHandler {
     // 5. Update conversation's latest message preview and timestamp (only if message actually inserted or preview is newer)
     const preview = text && text.trim() ? text.trim().substring(0, 150) : `[${messageType}]`;
     context._dbOpCounter?.inc();
-    await ConversationModel.updateLastMessage(conversation.id, {
+    // Use the row the UPDATE returns so live events carry the NEW timestamp/preview (not the pre-update read).
+    // Null means the stored value is already newer; the existing row stays authoritative in that case.
+    const updatedConversation = await ConversationModel.updateLastMessage(conversation.id, {
       lastMessageAt: timestamp,
       lastMessagePreview: preview,
     });
+    const conversationOut = updatedConversation ? { ...conversation, ...updatedConversation } : conversation;
 
     if (pendingMediaDownload && db.getStatus().connected) {
       await MediaDownloadJobModel.upsertJobsBatch([
@@ -1311,7 +1314,7 @@ class MessageHandler {
       `[DB Persist][${messageId}] Persisted message -> Conv: ${conversation.id} | Customer: ${customer.id} | Dir: ${direction}`
     );
 
-    return { customer, conversation, message: messageRecord, pendingMediaDownload };
+    return { customer, conversation: conversationOut, message: messageRecord, pendingMediaDownload };
   }
 
   /**
