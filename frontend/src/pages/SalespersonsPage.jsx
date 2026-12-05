@@ -57,7 +57,7 @@ export default function SalespersonsPage() {
       }
     } catch (err) {
       console.error('Failed to load salespersons:', err);
-      showToast('Failed to retrieve salespersons. Retrying...', 'error');
+      showToast('Failed to retrieve salespersons. Use Refresh to try again.', 'error');
     } finally {
       setLoading(false);
       if (isManual) setRefreshing(false);

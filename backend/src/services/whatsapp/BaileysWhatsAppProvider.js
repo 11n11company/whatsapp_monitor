@@ -65,6 +65,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     this.fallbackVersionCacheTtlMs = options.fallbackVersionCacheTtlMs ?? FALLBACK_VERSION_CACHE_TTL_MS;
     this.sessionLeaseMs = options.sessionLeaseMs ?? null;
     this.versionTimeoutMs = options.versionTimeoutMs ?? 1000;
+    // Bounded wait for the first history event after open; late history still recovers.
+    const envWait = parseInt(process.env.WA_HISTORY_WAIT_TIMEOUT_MS || '', 10);
+    this.historyWaitTimeoutMs = options.historyWaitTimeoutMs ?? (Number.isFinite(envWait) && envWait >= 0 ? envWait : 15 * 60 * 1000);
     this.initialQRWaitMs = options.initialQRWaitMs ?? 250;
     this.useSharedVersionCache = options.useSharedVersionCache !== false;
     this.historySyncMode = (options.historySyncMode || config.historySync?.mode || 'recent').toLowerCase() === 'compatibility'
@@ -82,6 +85,72 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     // Instance mirror for backward compatibility
     this.cachedVersion = null;
+
+    // Durable history jobs resolve their salesperson's live session context at execution time.
+    durableSyncCoordinator.setHandlers({
+      resolveSessionContext: (salespersonId) => this._resolveDurableSessionContext(salespersonId),
+    });
+  }
+
+  /**
+   * Starts the bounded wait for the first history event. Expiry reports the real state instead of 'pending' forever.
+   */
+  _armHistoryTimeout(sessionContext) {
+    if (sessionContext.historyTimer) clearTimeout(sessionContext.historyTimer);
+    sessionContext.historyTimer = null;
+    if (!(this.historyWaitTimeoutMs > 0) || sessionContext.historyReceivedAt) return;
+    const timer = setTimeout(() => {
+      sessionContext.historyTimer = null;
+      this._onHistoryWaitTimeout(sessionContext).catch(() => {});
+    }, this.historyWaitTimeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    sessionContext.historyTimer = timer;
+  }
+
+  async _onHistoryWaitTimeout(sessionContext) {
+    const { salespersonId } = sessionContext;
+    if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) return;
+    if (sessionContext.historyReceivedAt || sessionContext.historySyncCompleted) return;
+    const status = 'No history received (timed out)';
+    const progress = {
+      historyCoverage: 'unknown',
+      historySyncCompleted: false,
+      error: 'No history sync event received within the wait window',
+      lastSyncAt: new Date().toISOString(),
+    };
+    sessionContext.syncStatus = status;
+    perfLogger.logPerf('wa.history.wait_timeout', { salespersonId, waitMs: this.historyWaitTimeoutMs });
+    await WhatsAppSessionModel.updateSyncStatus(salespersonId, status, progress).catch(() => {});
+    await MessageHandler.markInitialSelectionTimedOut(salespersonId).catch(() => {});
+    MessageHandler.getEventBus().emit('sync:progress', {
+      type: 'sync_progress',
+      salespersonId,
+      status,
+      historySyncCompleted: false,
+      historyCoverage: 'unknown',
+      progress,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Live, per-salesperson context for durable history jobs (null when no session is active).
+   * The socket is informational only: durable writes are fenced in PostgreSQL by account epoch and paired JID.
+   */
+  _resolveDurableSessionContext(salespersonId) {
+    const session = this.activeSessions.get(salespersonId);
+    if (!session || session.cancelled) return null;
+    return {
+      salespersonId: session.salespersonId,
+      salespersonName: session.salespersonName,
+      salespersonPhone: session.salespersonPhone,
+      socket: session.socket || null,
+      socketGeneration: session.socketGeneration ?? null,
+      accountEpoch: Number(session.accountEpoch || 1),
+      pairedJid: session.pairedJid || session.authState?.state?.creds?.me?.id || null,
+      getPairedJid: () => session.pairedJid || session.authState?.state?.creds?.me?.id || null,
+      isSocketCurrent: () => this.activeSessions.get(salespersonId) === session && !session.cancelled,
+    };
   }
 
   static resetSharedVersionCache() {
@@ -1102,6 +1171,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       // Event: History sync from mobile phone (Existing contacts, chats, messages, LID mappings)
       socket.ev.on('messaging-history.set', async (history) => {
         if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
+        sessionContext.historyReceivedAt = Date.now();
+        if (sessionContext.historyTimer) {
+          clearTimeout(sessionContext.historyTimer);
+          sessionContext.historyTimer = null;
+        }
         try {
           const msgCount = Array.isArray(history?.messages) ? history.messages.length : 0;
           const chatCount = Array.isArray(history?.chats) ? history.chats.length : 0;
@@ -1362,6 +1436,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         : (sessionContext.credPersistError ? 'Credential persistence failed' : 'Initial sync pending');
 
       sessionContext.status = 'Connected';
+      this._armHistoryTimeout(sessionContext);
       sessionContext.syncStatus = initialSyncStatus;
       sessionContext.isRealConnection = true;
       sessionContext.transportConnected = true;
@@ -2056,6 +2131,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   async disconnect(salespersonId) {
     this._cancelPendingDatabaseSync(salespersonId);
     MessageHandler.cancelSalespersonQueues?.(salespersonId, 'admin_disconnect');
+    MessageHandler.cancelMediaRecovery?.(salespersonId);
     MessageHandler.clearSessionIdentityCache?.(salespersonId);
     const session = this.activeSessions.get(salespersonId);
     if (session) {
@@ -2268,6 +2344,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @returns {Promise<{ recovered: number, total: number }>}
    */
   async recoverAllSessions() {
+    // Persistent live-message spool: replay pending records after restart (no-op when spool is unavailable)
+    MessageHandler.startLiveSpoolReplay();
     // Non-blocking startup recovery of durable history/media jobs and expired leases
     durableSyncCoordinator.recoverOnStartup().catch((err) => {
       console.warn('[Baileys] Durable startup queue recovery notice:', err.message);

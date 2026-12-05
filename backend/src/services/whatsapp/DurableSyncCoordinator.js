@@ -7,6 +7,7 @@ const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaDownloadJobModel = require('../../models/mediaDownloadJobModel');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const SalespersonModel = require('../../models/salespersonModel');
+const { historySyncQueue } = require('./HistorySyncQueue');
 
 const INSTANCE_ID = `inst_${os.hostname().slice(0, 24)}_${process.pid}_${crypto.randomUUID().slice(0, 6)}`;
 
@@ -81,7 +82,7 @@ class DurableSyncCoordinator {
       });
 
       if (!res.accepted) {
-        if (res.reason === 'durable_capacity_exceeded') {
+        if (res.reason === 'durable_capacity_exceeded' || res.reason === 'account_capacity_exceeded') {
           this.metrics.chunksRejectedCapacity++;
         } else {
           this.metrics.chunksRejectedDbError++;
@@ -314,10 +315,31 @@ class DurableSyncCoordinator {
     try {
       // Verify current session epoch & paired identity fencing BEFORE committing anything
       const dbSess = await WhatsAppSessionModel.findBySalespersonId(job.salesperson_id);
-      const currentEpoch = Number(dbSess?.account_epoch || 1);
-      const currentPairedJid = dbSess?.paired_jid || null;
+
+      // Missing session row is TEMPORARY (never treated as epoch 1, which would bypass the fence).
+      // Release the job for bounded retry; it is not quarantined or completed.
+      if (!dbSess) {
+        perfLogger.logPerf('wa.durable.session_row_missing', {
+          salespersonId: job.salesperson_id,
+          jobId: job.id,
+          attempt: job.attempt_count,
+        });
+        const missingRow = await HistorySyncJobModel.markRetryOrFailed(job.id, this.instanceId, 'session_row_missing', {}).catch(() => null);
+        if (missingRow?.status === 'failed') await this._reportJobFailure(job, 'session_row_missing');
+        this.metrics.jobsRetried++;
+        return;
+      }
+
+      const currentEpoch = Number(dbSess.account_epoch || 1);
+      const currentPairedJid = dbSess.paired_jid || null;
 
       if (Number(job.account_epoch || 1) < currentEpoch || (job.paired_jid && currentPairedJid && job.paired_jid !== currentPairedJid)) {
+        perfLogger.logPerf('wa.durable.stale_job_rejected', {
+          salespersonId: job.salesperson_id,
+          jobId: job.id,
+          jobEpoch: Number(job.account_epoch || 1),
+          currentEpoch,
+        });
         await db.query(
           `UPDATE history_sync_jobs
            SET status = 'quarantined',
@@ -336,9 +358,22 @@ class DurableSyncCoordinator {
 
       const compacted = HistorySyncJobModel.decryptPayload(job.encrypted_payload);
       const repRow = await SalespersonModel.findById(job.salesperson_id);
-      const resolvedCtx = typeof this.handlers.resolveSessionContext === 'function'
+      let resolvedCtx = typeof this.handlers.resolveSessionContext === 'function'
         ? this.handlers.resolveSessionContext(job.salesperson_id)
         : null;
+      // An in-memory session is only used when it belongs to the same epoch and paired account as the DB.
+      // Otherwise the job runs with DB-fenced context only (no socket) and the batch fence still applies.
+      if (resolvedCtx && (
+        Number(resolvedCtx.accountEpoch || 1) !== currentEpoch ||
+        (resolvedCtx.pairedJid && currentPairedJid && resolvedCtx.pairedJid !== currentPairedJid) ||
+        (job.salesperson_id !== resolvedCtx.salespersonId && resolvedCtx.salespersonId)
+      )) {
+        perfLogger.logPerf('wa.durable.session_context_mismatch', {
+          salespersonId: job.salesperson_id,
+          jobId: job.id,
+        });
+        resolvedCtx = null;
+      }
 
       const execContext = {
         salespersonId: job.salesperson_id,
@@ -368,12 +403,16 @@ class DurableSyncCoordinator {
           durableJobId: job.id,
           workerOwner: this.instanceId,
           checkAborted: () => this.shuttingDown,
+          yieldBetweenBatches: () => historySyncQueue.liveCoordinator.yieldIfLivePending({
+            checkAborted: () => this.shuttingDown,
+          }),
           onBeforeBatchTx: async (txClient) => {
             await HistorySyncJobModel.assertActiveLeaseFence(
               job.id,
               this.instanceId,
               job.account_epoch,
-              txClient
+              txClient,
+              job.paired_jid || null
             );
           },
           onFinalBatchCommit: async (txClient, totals) => {
@@ -405,7 +444,8 @@ class DurableSyncCoordinator {
               job.id,
               this.instanceId,
               job.account_epoch,
-              txClient
+              txClient,
+              job.paired_jid || null
             );
             await HistorySyncJobModel.markCompleted(
               job.id,
@@ -437,6 +477,7 @@ class DurableSyncCoordinator {
       const updated = await HistorySyncJobModel.markRetryOrFailed(job.id, this.instanceId, err.message).catch(() => null);
       if (updated?.status === 'failed') {
         this.metrics.jobsFailed++;
+        await this._reportJobFailure(job, err.message);
       } else {
         this.metrics.jobsRetried++;
       }
@@ -447,6 +488,36 @@ class DurableSyncCoordinator {
         status: updated?.status || 'unknown',
         error: err.message,
       });
+    }
+  }
+
+  /**
+   * Exhausted retries must be visible: sync status becomes 'Synchronization failed' (never a success state).
+   */
+  async _reportJobFailure(job, errorMessage) {
+    try {
+      const MessageHandler = require('./MessageHandler');
+      const status = 'Synchronization failed';
+      const progress = {
+        error: String(errorMessage || 'history job failed').slice(0, 200),
+        historyCoverage: 'partial',
+        historySyncCompleted: false,
+        failedJobs: 1,
+        lastSyncAt: new Date().toISOString(),
+      };
+      await WhatsAppSessionModel.updateSyncStatus(job.salesperson_id, status, progress).catch(() => {});
+      MessageHandler.getEventBus().emit('sync:progress', {
+        type: 'sync_progress',
+        salespersonId: job.salesperson_id,
+        status,
+        historySyncCompleted: false,
+        historyCoverage: 'partial',
+        progress,
+        timestamp: new Date().toISOString(),
+      });
+      perfLogger.logPerf('wa.durable.job_failed_visible', { salespersonId: job.salesperson_id, jobId: job.id });
+    } catch {
+      // Visibility is best-effort; the job itself is already marked failed
     }
   }
 

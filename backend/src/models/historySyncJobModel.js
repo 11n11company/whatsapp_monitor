@@ -27,6 +27,8 @@ function getDurableLimits(overrides = {}) {
   return {
     maxJobs: overrides.maxJobs ?? q.durableQueueMaxJobs ?? 2000,
     maxBytes: overrides.maxBytes ?? q.durableQueueMaxBytes ?? 134217728,
+    perAccountMaxJobs: overrides.perAccountMaxJobs ?? q.durableQueuePerAccountMaxJobs ?? 400,
+    perAccountMaxBytes: overrides.perAccountMaxBytes ?? q.durableQueuePerAccountMaxBytes ?? 50331648,
     highWaterPct: overrides.highWaterPct ?? q.durableQueueHighWaterPct ?? 80,
     lowWaterPct: overrides.lowWaterPct ?? q.durableQueueLowWaterPct ?? 50,
     leaseMs: overrides.leaseMs ?? q.durableJobLeaseMs ?? 60000,
@@ -118,6 +120,30 @@ class HistorySyncJobModel {
           job: dupRes.rows[0],
           activeJobs,
           activeBytes,
+        };
+      }
+
+      // Per-account cap: one salesperson's backlog cannot consume the shared global capacity.
+      const accountRes = await db.query(
+        `SELECT COUNT(*)::int AS account_jobs, COALESCE(SUM(payload_size_bytes), 0)::bigint AS account_bytes
+         FROM history_sync_jobs
+         WHERE salesperson_id = $1 AND status IN ('pending', 'processing', 'retry_wait');`,
+        [salespersonId],
+        txClient
+      );
+      const accountJobs = Number(accountRes.rows[0]?.account_jobs || 0);
+      const accountBytes = Number(accountRes.rows[0]?.account_bytes || 0);
+      if (accountJobs + 1 > limits.perAccountMaxJobs || accountBytes + payloadSizeBytes > limits.perAccountMaxBytes) {
+        return {
+          accepted: false,
+          overflow: true,
+          durable: false,
+          reason: 'account_capacity_exceeded',
+          activeJobs,
+          activeBytes,
+          payloadSizeBytes,
+          maxJobs: limits.perAccountMaxJobs,
+          maxBytes: limits.perAccountMaxBytes,
         };
       }
 
@@ -246,6 +272,12 @@ class HistorySyncJobModel {
                  AND active.lease_expires_at >= CURRENT_TIMESTAMP
              )
            ORDER BY (
+             SELECT COALESCE(MAX(j3.updated_at), TIMESTAMP '1970-01-01')
+             FROM history_sync_jobs j3
+             WHERE j3.salesperson_id = s.id
+               AND j3.status IN ('processing', 'completed')
+           ) ASC NULLS FIRST,
+           (
              SELECT MIN(j2.created_at)
              FROM history_sync_jobs j2
              WHERE j2.salesperson_id = s.id
@@ -327,7 +359,7 @@ class HistorySyncJobModel {
    * still holds an unexpired lease at the current session account_epoch.
    * Prevents a worker whose lease expired from committing obsolete batches after takeover or epoch reset.
    */
-  static async assertActiveLeaseFence(jobId, workerOwner, expectedEpoch = null, client = null) {
+  static async assertActiveLeaseFence(jobId, workerOwner, expectedEpoch = null, client = null, expectedPairedJid = null) {
     const res = await db.query(
       `SELECT j.id, j.account_epoch
        FROM history_sync_jobs j
@@ -336,9 +368,15 @@ class HistorySyncJobModel {
          AND j.status = 'processing'
          AND j.worker_owner = $2
          AND j.lease_expires_at >= CURRENT_TIMESTAMP
-         AND ($3::bigint IS NULL OR COALESCE(ws.account_epoch, 1) = $3::bigint)
+         AND ($3::bigint IS NULL OR (ws.salesperson_id IS NOT NULL AND COALESCE(ws.account_epoch, 1) = $3::bigint))
+         AND ($4::varchar IS NULL OR ws.paired_jid IS NULL OR ws.paired_jid = $4::varchar)
        FOR UPDATE OF j;`,
-      [jobId, workerOwner, expectedEpoch !== null && expectedEpoch !== undefined ? Number(expectedEpoch) : null],
+      [
+        jobId,
+        workerOwner,
+        expectedEpoch !== null && expectedEpoch !== undefined ? Number(expectedEpoch) : null,
+        expectedPairedJid || null,
+      ],
       client
     );
 

@@ -14,6 +14,7 @@ const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const perfLogger = require('../../utils/perfLogger');
 const { historySyncQueue } = require('./HistorySyncQueue');
 const { mediaDownloadQueue } = require('./MediaDownloadQueue');
+const { getLiveSpool } = require('./LiveMessageSpool');
 const { durableSyncCoordinator } = require('./DurableSyncCoordinator');
 
 const HistorySyncType = baileys?.proto?.HistorySync?.HistorySyncType || {};
@@ -44,7 +45,15 @@ const MAX_DEDUP_CACHE = 5000;
 const sessionStateCache = new Map();
 const MAX_SESSION_IDENTITY_ENTRIES = 5000;
 const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const MIN_VALID_WA_TIMESTAMP_MS = 946684800000; // 2000-01-01T00:00:00.000Z
+const MIN_VALID_WA_TIMESTAMP_MS = 946684800000;
+// Media recovery retry state (Phase 10E.1): one timer and one in-flight pass per salesperson
+const MEDIA_RECOVERY_MAX_ATTEMPTS = 8;
+const mediaRecoveryRetries = new Map(); // salespersonId -> { timer, attempt }
+const mediaRecoveryInFlight = new Set();
+
+function isOpenSelection(selection) {
+  return selection?.status === 'pending' || selection?.status === 'timed_out';
+} // 2000-01-01T00:00:00.000Z
 
 /**
  * Configured historical synchronization window in hours (default: 72 hours)
@@ -541,6 +550,8 @@ class MessageHandler {
         const normalized = this.normalizeMessage(context, msg);
         if (normalized) {
           const dedupKey = `${salespersonId}:${normalized.messageId}`;
+          let stagedId = null;
+          let stageReason = null;
           if (recentlyProcessedKeys.has(dedupKey) && !isLive) {
             continue;
           }
@@ -556,8 +567,14 @@ class MessageHandler {
           // Persist message with retry resilience against transient database hiccups
           try {
             const msgPersistStartAt = Date.now();
+            if (isLive) {
+              const stage = this._stageLiveMessage(context, normalized, msg);
+              stagedId = stage.id;
+              stageReason = stage.reason;
+            }
             const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
             if (persisted) {
+              if (stagedId) this._removeStagedLiveMessage(salespersonId, stagedId);
               results.push(persisted);
 
               // Broadcast to SSE stream only after DB commit
@@ -622,6 +639,19 @@ class MessageHandler {
             }
           } catch (dbErr) {
             console.error(`[MessageHandler] Database error persisting msg ${normalized.messageId}:`, dbErr.message);
+            // Not persisted: release the dedup key so durable history recovery can still import it,
+            // and keep retrying live messages with bounded backoff instead of dropping them.
+            if (isLive && !stagedId) {
+              // Not durably staged and the DB write failed: report now, retries continue in memory
+              this._reportLiveIncomplete(salespersonId, stageReason || 'database_unavailable');
+            }
+            if (stagedId) {
+              // Staged on disk: keep the dedup key (history must not re-import it) and let replay persist it.
+              this._kickLiveSpoolReplay();
+            } else {
+              recentlyProcessedKeys.delete(dedupKey);
+              if (isLive) this._scheduleLiveRetry(context, normalized, msg, 1);
+            }
           }
         }
       }
@@ -757,6 +787,263 @@ class MessageHandler {
    * @param {number} [maxRetries=3]
    * @returns {Promise<Object|null>}
    */
+  /** Durable staging of a live message BEFORE the DB write. Returns the record id, or null if not staged. */
+  static _stageLiveMessage(context, normalized, rawMsg) {
+    try {
+      const id = getLiveSpool().stage({
+        salespersonId: context.salespersonId,
+        accountEpoch: Number(context.accountEpoch || 1),
+        pairedJid: context.pairedJid || (typeof context.getPairedJid === 'function' ? context.getPairedJid() : null) || null,
+        rawMsg,
+      });
+      return { id, reason: null };
+    } catch (err) {
+      const reason = err.code === 'SPOOL_FULL' ? 'spool_capacity_exceeded' : err.code === 'ENOSPC' ? 'disk_full' : 'spool_unavailable';
+      perfLogger.logPerf('wa.live.spool_stage_failed', { salespersonId: context.salespersonId, code: err.code || 'unknown' });
+      return { id: null, reason };
+    }
+  }
+
+  static _removeStagedLiveMessage(salespersonId, id) {
+    try {
+      getLiveSpool().remove(salespersonId, id);
+    } catch {
+      // Left on disk: replay persists it idempotently (ON CONFLICT DO NOTHING), so no loss
+    }
+  }
+
+  /** Explicit incomplete-capture report through sync status and SSE (never reported as synchronized). */
+  static _reportLiveIncomplete(salespersonId, reason) {
+    const status = 'Live message capture incomplete';
+    const progress = {
+      error: `Live message not safely captured (${reason})`,
+      historyCoverage: 'partial',
+      historySyncCompleted: false,
+      lastSyncAt: new Date().toISOString(),
+    };
+    WhatsAppSessionModel.updateSyncStatus(salespersonId, status, progress).catch(() => {});
+    messageEvents.emit('sync:progress', { type: 'sync_progress', salespersonId, status, historySyncCompleted: false, historyCoverage: 'partial', progress, timestamp: new Date().toISOString() });
+  }
+
+  static startLiveSpoolReplay() {
+    if (this._spoolTimer) return;
+    this._spoolTimer = setInterval(() => {
+      this.replayLiveSpool().catch(() => {});
+    }, 2000);
+    if (typeof this._spoolTimer.unref === 'function') this._spoolTimer.unref();
+  }
+
+  static _kickLiveSpoolReplay() {
+    this.startLiveSpoolReplay();
+    setImmediate(() => this.replayLiveSpool().catch(() => {}));
+  }
+
+  /**
+   * Replays staged live messages (fair: one due record per account per pass). Safe to run repeatedly.
+   * @returns {Promise<number>} number of records committed
+   */
+  static async replayLiveSpool() {
+    if (this._spoolReplaying) return 0;
+    this._spoolReplaying = true;
+    let committed = 0;
+    try {
+      const spool = getLiveSpool();
+      if (!spool.status().available) return 0;
+      // Startup only: promote or quarantine leftover .tmp files from an interrupted write (sync, so no
+      // in-process stage can be mid-write while this runs)
+      if (!spool.leftoversRecovered) {
+        const recovered = spool.recoverLeftovers();
+        if (recovered.promoted || recovered.quarantined) {
+          console.log(`[MessageHandler] Live spool leftovers: promoted=${recovered.promoted} quarantined=${recovered.quarantined}`);
+        }
+      }
+      for (const rec of spool.listDue()) {
+        try {
+          if (await this._replayRecord(spool, rec)) committed++;
+        } catch (err) {
+          console.error(`[MessageHandler] Live spool replay error for ${rec.salespersonId}:`, err.message);
+        }
+      }
+    } catch (err) {
+      console.error('[MessageHandler] Live spool replay unavailable:', err.message);
+    } finally {
+      this._spoolReplaying = false;
+    }
+    return committed;
+  }
+
+  static async _replayRecord(spool, rec) {
+    const { salespersonId } = rec;
+    const MAX_REPLAY_ATTEMPTS = 20;
+    let sess = null;
+    try {
+      sess = await WhatsAppSessionModel.findBySalespersonId(salespersonId);
+    } catch {
+      sess = null;
+    }
+    if (!sess) {
+      // Session row not visible (temporary): retry later, never discard
+      spool.markAttempt(rec);
+      return false;
+    }
+    const epoch = Number(sess.account_epoch || 1);
+    // A record without a paired JID is only accepted when the account has no paired JID yet
+    const pairedMismatch = Boolean(sess.paired_jid) && rec.pairedJid !== sess.paired_jid;
+    if (Number(rec.accountEpoch || 1) < epoch || pairedMismatch) {
+      spool.quarantine(salespersonId, rec._file, 'stale_account_epoch_or_paired_jid', 'rejected');
+      this._reportLiveIncomplete(salespersonId, 'stale session record rejected');
+      return false;
+    }
+
+    const live = durableSyncCoordinator.handlers?.resolveSessionContext?.(salespersonId) || null;
+    const usableLive = live && Number(live.accountEpoch || 1) === epoch ? live : null;
+    const context = {
+      salespersonId,
+      salespersonName: usableLive?.salespersonName || 'Salesperson',
+      salespersonPhone: usableLive?.salespersonPhone || '',
+      socket: usableLive?.socket || null,
+      socketGeneration: usableLive?.socketGeneration ?? null,
+      isSocketCurrent: usableLive?.isSocketCurrent || null,
+      accountEpoch: epoch,
+      pairedJid: sess.paired_jid || rec.pairedJid || null,
+      historySyncMode: 'recent',
+    };
+
+    let normalized = null;
+    try {
+      normalized = this.normalizeMessage(context, rec.rawMsg);
+    } catch {
+      normalized = null;
+    }
+    if (!normalized) {
+      spool.quarantine(salespersonId, rec._file, 'unnormalizable', 'rejected');
+      this._reportLiveIncomplete(salespersonId, 'unreadable staged message');
+      return false;
+    }
+
+    let persisted = null;
+    try {
+      persisted = await this.persistMessage(context, normalized, rec.rawMsg, { isLive: true });
+    } catch {
+      persisted = null;
+    }
+    if (!persisted) {
+      const attempts = spool.markAttempt(rec);
+      if (attempts >= MAX_REPLAY_ATTEMPTS) {
+        spool.quarantine(salespersonId, rec._file, 'replay_exhausted', 'rejected');
+        this._reportLiveIncomplete(salespersonId, 'replay attempts exhausted');
+      }
+      return false;
+    }
+
+    // Remove only after the database commit succeeded
+    spool.remove(salespersonId, rec.id);
+    trackProcessedKey(`${salespersonId}:${normalized.messageId}`);
+    if (persisted.message) {
+      messageEvents.emit('message:persisted', {
+        type: 'new_message',
+        isHistorical: false,
+        salespersonId,
+        customerId: persisted.customer?.id,
+        conversationId: persisted.conversation?.id,
+        messageId: persisted.message.id,
+        whatsappMessageId: persisted.message.whatsapp_message_id,
+        direction: persisted.message.direction,
+        isGroup: normalized.isGroup,
+        timestamp: persisted.message.message_timestamp,
+        data: { customer: persisted.customer, conversation: persisted.conversation, message: persisted.message },
+        customer: persisted.customer,
+        conversation: persisted.conversation,
+        message: persisted.message,
+      });
+      // Media: schedule now if a live socket exists; otherwise DB media jobs are recovered on reconnect
+      if (persisted.pendingMediaDownload && context.socket) {
+        this._ensureQueuesConfigured();
+        mediaDownloadQueue.enqueue({
+          priority: 'live',
+          salespersonId,
+          conversationId: persisted.conversation?.id,
+          messageId: persisted.message.id,
+          whatsappMessageId: persisted.message.whatsapp_message_id,
+          mediaId: persisted.pendingMediaDownload.mediaId,
+          rawMsg: persisted.pendingMediaDownload.rawMsg,
+          socket: context.socket,
+          fileName: persisted.pendingMediaDownload.fileName,
+          mimeType: persisted.pendingMediaDownload.mimeType,
+          socketGeneration: context.socketGeneration ?? null,
+          isSocketCurrent: context.isSocketCurrent || null,
+        });
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Bounded background retry for a live message whose DB write failed (temporary DB outage).
+   * Exhaustion is surfaced as an incomplete capture; it is never reported as synchronized.
+   */
+  static _scheduleLiveRetry(context, normalized, rawMsg, attempt = 1) {
+    const maxAttempts = 6;
+    const { salespersonId } = context;
+    if (attempt > maxAttempts) {
+      console.error(`[MessageHandler][${salespersonId}] Live message ${normalized.messageId} not persisted after ${maxAttempts} retries`);
+      perfLogger.logPerf('wa.live.persist_abandoned', { salespersonId, attempts: maxAttempts });
+      const progress = { error: 'Live message capture incomplete (database unavailable)', historyCoverage: 'partial', historySyncCompleted: false, lastSyncAt: new Date().toISOString() };
+      WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Live message capture incomplete', progress).catch(() => {});
+      messageEvents.emit('sync:progress', { type: 'sync_progress', salespersonId, status: 'Live message capture incomplete', historySyncCompleted: false, historyCoverage: 'partial', progress, timestamp: new Date().toISOString() });
+      return;
+    }
+    const baseMs = this.liveRetryBaseMs || 2000;
+    const timer = setTimeout(async () => {
+      try {
+        const persisted = await this.persistMessage(context, normalized, rawMsg, { isLive: true });
+        if (persisted?.message) {
+          // Re-record dedup so later history recovery cannot persist this message a second time
+          trackProcessedKey(`${salespersonId}:${normalized.messageId}`);
+          const ssePayload = {
+            type: 'new_message',
+            isHistorical: false,
+            salespersonId,
+            customerId: persisted.customer?.id,
+            conversationId: persisted.conversation?.id,
+            messageId: persisted.message.id,
+            whatsappMessageId: persisted.message.whatsapp_message_id,
+            direction: persisted.message.direction,
+            isGroup: normalized.isGroup,
+            timestamp: persisted.message.message_timestamp,
+            data: { customer: persisted.customer, conversation: persisted.conversation, message: persisted.message },
+            customer: persisted.customer,
+            conversation: persisted.conversation,
+            message: persisted.message,
+          };
+          messageEvents.emit('message:persisted', ssePayload);
+
+          // Media scheduling for a retried live message (same policy as the primary live path)
+          if (persisted.pendingMediaDownload && context.socket) {
+            this._ensureQueuesConfigured();
+            mediaDownloadQueue.enqueue({
+              priority: 'live',
+              salespersonId,
+              conversationId: persisted.conversation?.id,
+              messageId: persisted.message.id,
+              whatsappMessageId: persisted.message.whatsapp_message_id,
+              mediaId: persisted.pendingMediaDownload.mediaId,
+              rawMsg: persisted.pendingMediaDownload.rawMsg,
+              socket: context.socket,
+              fileName: persisted.pendingMediaDownload.fileName,
+              mimeType: persisted.pendingMediaDownload.mimeType,
+              socketGeneration: context.socketGeneration ?? null,
+              isSocketCurrent: context.isSocketCurrent || null,
+            });
+          }
+        }
+      } catch {
+        this._scheduleLiveRetry(context, normalized, rawMsg, attempt + 1);
+      }
+    }, baseMs * Math.pow(2, attempt - 1));
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
   static async persistMessageWithRetry(context, normalized, rawMsg = null, maxRetries = 3, options = {}) {
     let attempt = 0;
     while (attempt < maxRetries) {
@@ -1497,7 +1784,7 @@ class MessageHandler {
         (sessionState.cumulative.rejectedUnstagedMessages || 0) + eligibleCount;
       sessionState.cumulative.overflowed = Boolean(stageRes.overflow);
 
-      const errStatus = stageRes.reason === 'durable_capacity_exceeded'
+      const errStatus = (stageRes.reason === 'durable_capacity_exceeded' || stageRes.reason === 'account_capacity_exceeded')
         ? 'Synchronization partially completed'
         : 'Synchronization stalled (DB unavailable)';
       const gapProgress = {
@@ -1545,19 +1832,79 @@ class MessageHandler {
   /**
    * Recover pending durable media download jobs once a salesperson socket connects.
    */
-  static async recoverPendingMediaForSession(context) {
-    const salespersonId = context?.salespersonId;
-    if (!salespersonId || !context?.socket || !db.getStatus().connected) {
-      return { recovered: 0 };
-    }
-    this._ensureQueuesConfigured();
-    const pendingRows = await MediaDownloadJobModel.listRecoverableForSalesperson(salespersonId, {
-      accountEpoch: context.accountEpoch ? Number(context.accountEpoch) : null,
-      limit: 250,
-    }).catch(() => []);
+  /** Cancels any pending media recovery retry for an account (disconnect, replacement). */
+  static mediaRecoveryBaseMs = 2000;
 
+  static cancelMediaRecovery(salespersonId) {
+    const entry = mediaRecoveryRetries.get(salespersonId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      mediaRecoveryRetries.delete(salespersonId);
+    }
+  }
+
+  /**
+   * Bounded retry while the same socket stays current. One timer per account; a new schedule replaces the old.
+   * @returns {boolean} true when a retry was scheduled
+   */
+  static _scheduleMediaRecoveryRetry(context, attempt) {
+    const id = context.salespersonId;
+    this.cancelMediaRecovery(id);
+    if (attempt >= MEDIA_RECOVERY_MAX_ATTEMPTS) {
+      console.warn(`[MediaRecovery] Giving up for ${id} after ${attempt} attempts; pending jobs stay in DB for the next connection`);
+      return false;
+    }
+    const delayMs = Math.min(60000, this.mediaRecoveryBaseMs * Math.pow(2, attempt));
+    const timer = setTimeout(() => {
+      const entry = mediaRecoveryRetries.get(id);
+      if (!entry || entry.timer !== timer) return;
+      mediaRecoveryRetries.delete(id);
+      // Stale session (replaced or disconnected): never recover on its behalf
+      if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) return;
+      this.recoverPendingMediaForSession(context, attempt + 1).catch(() => {});
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    mediaRecoveryRetries.set(id, { timer, attempt });
+    return true;
+  }
+
+  static async recoverPendingMediaForSession(context, attempt = 0) {
+    const salespersonId = context?.salespersonId;
+    if (!salespersonId || !context?.socket) return { recovered: 0 };
+    if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) return { recovered: 0, stale: true };
+    // Duplicate prevention: one recovery pass per account at a time
+    if (mediaRecoveryInFlight.has(salespersonId)) return { recovered: 0, deduplicated: true };
+    // A newer recovery supersedes any retry still waiting for this account
+    this.cancelMediaRecovery(salespersonId);
+    if (!db.getStatus().connected) {
+      return { recovered: 0, retryScheduled: this._scheduleMediaRecoveryRetry(context, attempt) };
+    }
+
+    mediaRecoveryInFlight.add(salespersonId);
+    try {
+      this._ensureQueuesConfigured();
+      let dbError = false;
+      const pendingRows = await MediaDownloadJobModel.listRecoverableForSalesperson(salespersonId, {
+        accountEpoch: context.accountEpoch ? Number(context.accountEpoch) : null,
+        limit: 250,
+      }).catch(() => {
+        dbError = true;
+        return [];
+      });
+      if (dbError) {
+        return { recovered: 0, retryScheduled: this._scheduleMediaRecoveryRetry(context, attempt) };
+      }
+      return await this._enqueueRecoverableMedia(context, pendingRows);
+    } finally {
+      mediaRecoveryInFlight.delete(salespersonId);
+    }
+  }
+
+  static async _enqueueRecoverableMedia(context, pendingRows) {
+    const salespersonId = context.salespersonId;
     let recovered = 0;
     for (const row of pendingRows) {
+      if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) break;
       if (!row.encrypted_download_meta) {
         await MediaDownloadJobModel.markFailedOrExpiredByMediaId(row.media_id, {
           expired: true,
@@ -1611,6 +1958,17 @@ class MessageHandler {
    * True while the first-connection import is in progress. Contact/chat metadata may then update
    * existing customers but must never create new customer rows.
    */
+  /**
+   * An import selection is open while pending, or after a timeout (late history must still obey the cap).
+   * A timed-out import no longer locks contact/chat imports.
+   */
+  static async markInitialSelectionTimedOut(salespersonId) {
+    const sel = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId).catch(() => null);
+    if (sel?.status === 'pending') {
+      await WhatsAppSessionModel.replaceInitialCustomerSelection(salespersonId, sel, { ...sel, status: 'timed_out', decidedAt: new Date().toISOString() }).catch(() => null);
+    }
+  }
+
   static async _initialImportPending(salespersonId) {
     if (getInitialCustomerLimit() <= 0 || !salespersonId) return false;
     const selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
@@ -1625,7 +1983,7 @@ class MessageHandler {
     if (limit <= 0 || !salespersonId) return entries;
 
     let selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
-    if (selection && selection.status !== 'pending') return entries;
+    if (selection && !isOpenSelection(selection)) return entries;
 
     if (!selection) {
       // Compare-and-set claim: concurrent chunks cannot persist different selections; the first writer wins
@@ -1635,11 +1993,15 @@ class MessageHandler {
         : { status: 'pending', limit, selectedJids: [], decidedAt: new Date().toISOString() };
       selection = await WhatsAppSessionModel.claimInitialCustomerSelection(salespersonId, candidate);
       if (!selection) {
-        identityDiagnostic('initial_customer_selection', { status: 'no_session_row' });
-        return [];
+        // Session row not available yet: fail the chunk so the durable job is retried (bounded by max_attempts).
+        // Never return [] here: that silently discards eligible history and lets the job complete.
+        identityDiagnostic('initial_customer_selection', { status: 'session_row_missing_retry' });
+        const err = new Error('whatsapp_sessions row unavailable for initial customer selection; retry required');
+        err.code = 'INITIAL_SELECTION_SESSION_ROW_MISSING';
+        throw err;
       }
     }
-    if (selection.status !== 'pending') return entries;
+    if (!isOpenSelection(selection)) return entries;
 
     // Grow the selection with distinct individuals from THIS chunk until the limit is reached.
     // Streaming only: no history is buffered. Each step is a compare-and-set on the stored value.
@@ -1659,9 +2021,9 @@ class MessageHandler {
       }
       // Another writer changed it first: re-read and retry against the current value
       selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
-      if (!selection || selection.status !== 'pending') break;
+      if (!selection || !isOpenSelection(selection)) break;
     }
-    if (!selection || selection.status !== 'pending') return selection ? entries : [];
+    if (!selection || !isOpenSelection(selection)) return selection ? entries : [];
 
     const selected = new Set(selection.selectedJids || []);
     const isSelected = (jid) =>
@@ -2353,7 +2715,7 @@ class MessageHandler {
     if (historySyncCompleted) {
       try {
         const sel = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
-        if (sel?.status === 'pending') {
+        if (isOpenSelection(sel)) {
           await WhatsAppSessionModel.setInitialCustomerSelection(salespersonId, { ...sel, status: 'completed', completedAt: new Date().toISOString() });
         }
       } catch (err) {
@@ -3205,5 +3567,7 @@ class MessageHandler {
     return getHistoryBatchSize();
   }
 }
+
+MessageHandler.liveRetryBaseMs = 2000;
 
 module.exports = MessageHandler;

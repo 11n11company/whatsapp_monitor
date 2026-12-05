@@ -144,10 +144,14 @@ async function testInitialSelectionIsolation() {
     const eKept = await MH._applyInitialCustomerLimit('E', eChunk, state());
     assert('T8 existing salesperson keeps all history (no limit)', eKept.length === 4);
 
-    // KNOWN LIMITATION (not a confirmed production cause, not changed): with no whatsapp_sessions row the
-    // limiter returns [] and the chunk is dropped without retry. Printed, not asserted.
-    const noRowKept = await MH._applyInitialCustomerLimit('Z', [entry('z1@s.whatsapp.net', 1)], state());
-    console.log(`  [NOTE] T8 known limitation: chunk without a session row keeps ${noRowKept.length} message(s) (silent drop)`);
+    // Missing whatsapp_sessions row: a retryable error, never a silent drop
+    let zErr = null;
+    try {
+      await MH._applyInitialCustomerLimit('Z', [entry('z1@s.whatsapp.net', 1)], state());
+    } catch (e) {
+      zErr = e;
+    }
+    assert('T8 missing session row raises a retryable error (no silent drop)', zErr?.code === 'INITIAL_SELECTION_SESSION_ROW_MISSING');
   } catch (err) {
     failed++;
     console.error('  [FAIL] T8 unexpected error:', err);

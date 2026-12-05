@@ -568,7 +568,8 @@ export default function ConversationsPage() {
     if (c.display_name && !c.display_name.includes('@') && c.display_name !== c.phone_number) {
       return c.display_name;
     }
-    return c.phone_number || 'Unknown Contact';
+    // Never show LID digits as a phone or name: unresolved contacts read "Unknown number"
+    return c.phone_number || 'Unknown number';
   };
 
   // Details pane content component (shared between desktop right column and mobile drawer)
@@ -988,7 +989,9 @@ export default function ConversationsPage() {
                         </div>
                         <div className="flex items-center gap-1.5 text-[11px] text-gray-500 truncate">
                           <span className="font-mono text-gray-600 truncate">
-                            {isGroup ? activeCustomer.whatsapp_id : activeCustomer.phone_number || activeCustomer.whatsapp_id}
+                            {isGroup
+                              ? activeCustomer.whatsapp_id
+                              : activeCustomer.phone_number || (isLid ? 'Unknown number' : activeCustomer.whatsapp_id)}
                           </span>
                           <span className="hidden sm:inline">•</span>
                           <span className="text-emerald-800 font-medium truncate hidden sm:inline">
