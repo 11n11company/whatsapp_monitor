@@ -10,11 +10,11 @@
  * 6. After the initial run completes, a reconnect/new history run is NOT limited again.
  * 7. A salesperson with existing individual customers is never limited (existing data preserved).
  *
- * Run: DB_NAME=whatsapp_monitor_test NODE_ENV=test node tests/initialCustomerLimit.test.js
+ * Run: DB_NAME=whatsapp_monitor_phase10f_test NODE_ENV=test node tests/initialCustomerLimit.test.js
  */
 
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
-assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
 
 const crypto = require('crypto');
 const db = require('../src/config/db');

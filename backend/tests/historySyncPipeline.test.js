@@ -13,6 +13,11 @@
 
 const crypto = require('crypto');
 const db = require('../src/config/db');
+const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
+assertSafeTestDatabase();
+// This file tests the 72h window and persistence pipeline. The first-connection customer cap is covered by
+// initialCustomerLimit.test.js, so it is disabled here (groups are excluded only while the cap applies).
+process.env.WA_INITIAL_CUSTOMER_LIMIT = '0';
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');
 const MessageModel = require('../src/models/messageModel');

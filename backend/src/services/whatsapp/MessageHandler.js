@@ -12,6 +12,7 @@ const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaService = require('../media/mediaService');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const perfLogger = require('../../utils/perfLogger');
+const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
 const liveDiag = require('../../utils/liveDiagnostics');
 const { historySyncQueue } = require('./HistorySyncQueue');
 const { mediaDownloadQueue } = require('./MediaDownloadQueue');
@@ -2190,6 +2191,12 @@ class MessageHandler {
       selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
       if (!selection || !isOpenSelection(selection)) break;
     }
+    perfLogger.logPerf('wa.history.initial_selection', {
+      acct: opaqueAccountId(salespersonId),
+      status: selection?.status ?? null,
+      limit,
+      selected: selection?.selectedJids?.length ?? 0,
+    });
     if (!selection || !isOpenSelection(selection)) return selection ? entries : [];
 
     const selected = new Set(selection.selectedJids || []);
@@ -2720,6 +2727,11 @@ class MessageHandler {
 
         if (batchOutcome.insertedRows.length > 0 && timeToFirstEligibleMessageMs === null) {
           timeToFirstEligibleMessageMs = Date.now() - syncStartAt;
+          perfLogger.logPerf('wa.history.first_conversation_persisted', {
+            acct: opaqueAccountId(salespersonId),
+            msSinceSyncStart: timeToFirstEligibleMessageMs,
+            insertedInBatch: batchOutcome.insertedRows.length,
+          });
         }
 
         // Check session staleness before post-commit emissions / media scheduling

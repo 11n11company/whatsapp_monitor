@@ -10,11 +10,11 @@
  * 5. A group message without pushName takes the participant's known name (never a JID or phone).
  * 6. Re-delivering the same chunk is idempotent (no duplicates, no repeated name writes).
  *
- * Run: DB_NAME=whatsapp_monitor_test node tests/nameResolution.test.js
+ * Run: DB_NAME=whatsapp_monitor_phase10f_test node tests/nameResolution.test.js
  */
 
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
-assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
 
 const crypto = require('crypto');
 const db = require('../src/config/db');

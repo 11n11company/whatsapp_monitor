@@ -7,11 +7,11 @@
  *    a verified alternate phone JID (participantAlt) is used when present.
  * 3. A LID participant with no verified phone is stored with no phone-derived name.
  *
- * Run: DB_NAME=whatsapp_monitor_test NODE_ENV=test node tests/initialSelectionAndParticipants.test.js
+ * Run: DB_NAME=whatsapp_monitor_phase10f_test NODE_ENV=test node tests/initialSelectionAndParticipants.test.js
  */
 
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
-assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
 
 process.env.WA_INITIAL_CUSTOMER_LIMIT = '3';
 

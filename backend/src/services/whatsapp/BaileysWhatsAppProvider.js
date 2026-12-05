@@ -13,6 +13,7 @@ const WhatsAppAuthModel = require('../../models/whatsappAuthModel');
 const SalespersonModel = require('../../models/salespersonModel');
 const db = require('../../config/db');
 const perfLogger = require('../../utils/perfLogger');
+const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
 const liveDiag = require('../../utils/liveDiagnostics');
 const config = require('../../config/env');
 const { LeaseRetryScheduler } = require('./LeaseRetryScheduler');
@@ -1282,7 +1283,20 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           console.log(
             `[Baileys][${salespersonName}] messaging-history.set event received: ${msgCount} messages, ${chatCount} chats, ${contactCount} contacts (syncType: ${history?.syncType}, mode: ${this.historySyncMode})`
           );
-          await MessageHandler.acceptDurableHistoryChunk(handlerContext, history);
+          const chunkResult = await MessageHandler.acceptDurableHistoryChunk(handlerContext, history);
+          perfLogger.logPerf('wa.history.chunk_result', {
+            acct: opaqueAccountId(salespersonId),
+            syncType: history?.syncType ?? null,
+            historySyncMode: this.historySyncMode,
+            msgCount,
+            chatCount,
+            contactCount,
+            accepted: Boolean(chunkResult?.accepted),
+            durable: Boolean(chunkResult?.durable),
+            reason: chunkResult?.reason || null,
+            eligibleCount: chunkResult?.eligibleCount ?? null,
+            sinceOpenMs: elapsedSince(sessionContext.perfTimings?.connectedAt),
+          });
         } catch (err) {
           console.error(`[Baileys][${salespersonName}] Error in messaging-history.set:`, err.message);
         }

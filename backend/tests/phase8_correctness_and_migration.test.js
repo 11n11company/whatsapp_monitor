@@ -4,7 +4,7 @@
  * - Task 3: Atomic Concurrent Capacity Enforcement, Expired-Lease Multi-Batch Worker Fencing & Post-Clear Auth Epoch Fencing
  * - Task 15: Health Endpoint Rate-Limiter Bypass & Readiness Semantics
  *
- * Strictly executes against isolated local PostgreSQL databases (`whatsapp_monitor_mig008_audit` & `whatsapp_monitor_test`).
+ * Strictly executes against isolated local PostgreSQL databases (`whatsapp_monitor_mig008_audit` & `whatsapp_monitor_phase10f_test`).
  * Never touches `whatsapp_monitor` or remote production hosts.
  */
 
@@ -18,7 +18,7 @@ const { initAuthCreds, BufferJSON } = require('@whiskeysockets/baileys');
 
 process.env.DB_REQUIRE_REAL = 'true';
 if (!process.env.DB_NAME) {
-  process.env.DB_NAME = 'whatsapp_monitor_test';
+  process.env.DB_NAME = 'whatsapp_monitor_phase10f_test';
 }
 
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
@@ -297,7 +297,7 @@ async function runPhase8CorrectnessAudit() {
   console.log('  Phase 8 Migration Compatibility, Lease Fencing & Security Suite');
   console.log('======================================================================');
 
-  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
   console.log(`[TestDBGuard] Verified isolated database: ${guard.host}:${guard.port}/${guard.database}`);
 
   const conn = await db.testConnection();

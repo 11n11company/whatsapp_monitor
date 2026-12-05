@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const db = require('../../config/db');
 const config = require('../../config/env');
 const perfLogger = require('../../utils/perfLogger');
+const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
 const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaDownloadJobModel = require('../../models/mediaDownloadJobModel');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
@@ -304,6 +305,12 @@ class DurableSyncCoordinator {
   }
 
   async _executeClaimedJob(job, leaseMs) {
+    perfLogger.logPerf('wa.durable.job_claimed', {
+      acct: opaqueAccountId(job.salesperson_id),
+      jobId: job.id,
+      attempt: job.attempt_count ?? null,
+      jobAgeMs: elapsedSince(job.created_at ? new Date(job.created_at).getTime() : null),
+    });
     const executeFn = this.handlers.executeChunk;
     if (typeof executeFn !== 'function') {
       await HistorySyncJobModel.markRetryOrFailed(job.id, this.instanceId, 'No executeChunk handler registered', {

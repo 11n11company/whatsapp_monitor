@@ -16,6 +16,8 @@
 const http = require('http');
 const app = require('../src/app');
 const db = require('../src/config/db');
+const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
+assertSafeTestDatabase();
 const config = require('../src/config/env');
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');
@@ -43,11 +45,11 @@ async function runPhase11Tests() {
 
   await db.testConnection();
 
-  const salespersonId = '5358e311-eaf5-4708-871c-e27dcd8baba0'; // mohammed
+  const salespersonId = require('crypto').randomUUID();
   const repContext = {
     salespersonId,
-    salespersonName: 'mohammed',
-    salespersonPhone: '+859165987',
+    salespersonName: 'Test Salesperson',
+    salespersonPhone: '+15550000000',
   };
 
   try {
@@ -56,7 +58,7 @@ async function runPhase11Tests() {
       `INSERT INTO salespersons (id, name, phone_number, is_active, connection_status)
        VALUES ($1, $2, $3, true, 'Connected')
        ON CONFLICT (id) DO UPDATE SET is_active = true, connection_status = 'Connected';`,
-      [salespersonId, 'mohammed', '+859165987']
+      [salespersonId, 'Test Salesperson', '+15550000000']
     );
 
     // ====================================================================

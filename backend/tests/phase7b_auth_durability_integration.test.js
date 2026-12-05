@@ -2,7 +2,7 @@
  * Phase 7B: Authentication Durability, Clock-Independent Revision Ordering,
  * Epoch Isolation & Worker Lease Fencing — Real PostgreSQL Integration Suite
  *
- * Strictly executes against isolated non-production `whatsapp_monitor_test`.
+ * Strictly executes against isolated non-production `whatsapp_monitor_phase10f_test`.
  */
 
 const fs = require('fs');
@@ -40,7 +40,7 @@ async function runTests() {
   console.log('  Phase 7B Auth Durability & Revision Ordering Integration Suite');
   console.log('======================================================================\n');
 
-  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
   console.log(`[TestDBGuard] Verified isolated database: ${guard.host}:${guard.port}/${guard.database}`);
 
   const conn = await db.testConnection();

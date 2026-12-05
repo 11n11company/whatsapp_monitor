@@ -10,11 +10,11 @@
  * 5. Ambiguous identity (several candidate rows) does not create another row.
  * 6. customer:updated SSE events fire for rows whose name changed.
  *
- * Run: DB_NAME=whatsapp_monitor_test node tests/customerIdentityReconciliation.test.js
+ * Run: DB_NAME=whatsapp_monitor_phase10f_test node tests/customerIdentityReconciliation.test.js
  */
 
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
-assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
 
 const crypto = require('crypto');
 const db = require('../src/config/db');

@@ -4,7 +4,7 @@ process.env.WA_INITIAL_CUSTOMER_LIMIT = process.env.WA_INITIAL_CUSTOMER_LIMIT ||
  * Phase 7B: Durable History Recovery, Atomic Worker Leases, Ambiguous Commit Reconciliation,
  * Media Recovery, SSE Completeness, Real Process SIGKILL/SIGTERM Crash Recovery & EXPLAIN ANALYZE
  *
- * Strictly executes against isolated non-production `whatsapp_monitor_test`.
+ * Strictly executes against isolated non-production `whatsapp_monitor_phase10f_test`.
  */
 
 const fs = require('fs');
@@ -100,7 +100,7 @@ async function runTests() {
   console.log('  Phase 7B Real PostgreSQL Recovery & Reliability Verification Suite');
   console.log('======================================================================\n');
 
-  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_test' });
+  const guard = assertSafeTestDatabase({ requiredDatabase: 'whatsapp_monitor_phase10f_test' });
   console.log(`[TestDBGuard] Verified isolated database: ${guard.host}:${guard.port}/${guard.database}`);
 
   const conn = await db.testConnection();
@@ -409,7 +409,7 @@ async function runTests() {
       crashScriptPath,
       `
 process.env.DB_REQUIRE_REAL = 'true';
-process.env.DB_NAME = 'whatsapp_monitor_test';
+process.env.DB_NAME = 'whatsapp_monitor_phase10f_test';
 const db = require(${JSON.stringify(path.resolve(__dirname, '../src/config/db'))});
 const HistorySyncJobModel = require(${JSON.stringify(path.resolve(__dirname, '../src/models/historySyncJobModel'))});
 const MessageHandler = require(${JSON.stringify(path.resolve(__dirname, '../src/services/whatsapp/MessageHandler'))});
@@ -447,7 +447,7 @@ const { durableSyncCoordinator } = require(${JSON.stringify(path.resolve(__dirna
       new Promise((resolve) => {
         const child = spawn(process.execPath, [crashScriptPath, ...args], {
           cwd: path.resolve(__dirname, '..'),
-          env: { ...process.env, DB_NAME: 'whatsapp_monitor_test', DB_REQUIRE_REAL: 'true' },
+          env: { ...process.env, DB_NAME: 'whatsapp_monitor_phase10f_test', DB_REQUIRE_REAL: 'true' },
           stdio: 'pipe',
         });
         child.on('exit', (code) => resolve(code));
