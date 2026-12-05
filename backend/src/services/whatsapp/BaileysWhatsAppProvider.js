@@ -40,6 +40,8 @@ function getSupportedBaileysFallbackVersion() {
  * Production QR-based WhatsApp Web multi-device connection adapter.
  * Uses authenticated encryption at rest (AES-256-GCM) for all session credentials.
  */
+const RECOVERY_WAIT_TIMED_OUT = Symbol('recoveryWaitTimedOut');
+
 class BaileysWhatsAppProvider extends WhatsAppProvider {
   constructor(options = {}) {
     super('baileys');
@@ -72,6 +74,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const envWait = parseInt(process.env.WA_HISTORY_WAIT_TIMEOUT_MS || '', 10);
     this.historyWaitTimeoutMs = options.historyWaitTimeoutMs ?? (Number.isFinite(envWait) && envWait >= 0 ? envWait : 15 * 60 * 1000);
     this.initialQRWaitMs = options.initialQRWaitMs ?? 250;
+    // Upper bound for recovery joining an in-flight connect; a stalled account must not block startup
+    this.recoveryPendingWaitMs = options.recoveryPendingWaitMs ?? 10000;
     this.useSharedVersionCache = options.useSharedVersionCache !== false;
     this.historySyncMode = (options.historySyncMode || config.historySync?.mode || 'recent').toLowerCase() === 'compatibility'
       ? 'compatibility'
@@ -541,6 +545,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     if (!sessionContext?.socket) return;
     const sock = sessionContext.socket;
     sessionContext.socket = null;
+    sessionContext.listenerRegistered = false;
     try {
       sock.ev?.removeAllListeners?.();
     } catch {
@@ -567,9 +572,15 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       liveDiag.diag('session_snapshot', {
         sp,
         gen: ctx.socketGeneration,
+        connectionGeneration: ctx.socketGeneration,
         accountEpoch: ctx.accountEpoch,
         status: typeof ctx.status === 'string' ? ctx.status.toLowerCase().replace(/\s+/g, '_') : undefined,
-        wsState: ctx.socket?.ws?.readyState,
+        socketPresent: Boolean(ctx.socket),
+        transportState: this._transportState(ctx.socket),
+        isBuffering: ctx.socket?.ev?.isBuffering?.() === true,
+        listenerRegistered: ctx.listenerRegistered === true,
+        pendingConnection: this.pendingConnections.has(sp),
+        lastUpsertAgeMs: liveDiag.ageMs(marks.lastUpsertAt),
         reconnectAttempt: ctx.reconnectAttempts,
         lastLiveAgeMs: liveDiag.ageMs(marks.lastLiveEventAt),
         lastPersistAgeMs: liveDiag.ageMs(marks.lastPersistAt),
@@ -577,6 +588,36 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         mediaQueueDepth: queueDepth,
       });
     }
+  }
+
+  /**
+   * Transport state from the installed Baileys client wrapper (socket.ws exposes isOpen/isClosing/isClosed).
+   * Returns a short enum token only.
+   */
+  _transportState(socket) {
+    if (!socket) return 'no_socket';
+    const ws = socket.ws;
+    if (!ws) return 'unknown';
+    if (ws.isOpen === true) return 'open';
+    if (ws.isClosing === true) return 'closing';
+    if (ws.isClosed === true) return 'closed';
+    return 'unknown';
+  }
+
+  /**
+   * A session is genuinely healthy only when it is current, unexpired in memory, its socket owns
+   * listeners, and the transport is open. The DB 'Connected' flag alone is never sufficient.
+   */
+  _isHealthySession(ctx) {
+    if (!ctx || ctx.cancelled || this.activeSessions.get(ctx.salespersonId) !== ctx) return false;
+    const sock = ctx.socket;
+    return Boolean(
+      sock &&
+      ctx.listenerRegistered === true &&
+      ctx.status === 'Connected' &&
+      ctx.transportConnected === true &&
+      sock.ws?.isOpen === true
+    );
   }
 
   isCurrentSocket(sessionContext, socket, generation) {
@@ -606,9 +647,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const { id: salespersonId } = salesperson;
     const { forceReset = false } = options;
 
-    // Fast path: return active connected session immediately
+    // Fast path: a genuinely healthy live socket makes repeated connect requests idempotent (no teardown).
+    // Explicit reset (forceReset) and non-healthy sessions still fall through to the reconnect path.
     const existing = this.activeSessions.get(salespersonId);
-    if (!forceReset && existing && existing.status === 'Connected' && !existing.cancelled) {
+    if (!forceReset && this._isHealthySession(existing)) {
       return {
         success: true,
         status: 'Connected',
@@ -1244,6 +1286,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           count: Array.isArray(upsert?.messages) ? upsert.messages.length : 0,
         };
         liveDiag.diag('upsert_received', upsertFields);
+        liveDiag.mark(salespersonId, 'lastUpsertAt');
         if (!this.isCurrentSocket(sessionContext, socket, generation)) {
           liveDiag.diag('upsert_rejected', { ...upsertFields, reason: 'stale_session_or_socket' });
           return;
@@ -1263,6 +1306,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           console.error(`[Baileys][${salespersonName}] Error in messages.upsert:`, err.message);
         }
       });
+      sessionContext.listenerRegistered = true;
 
       // Event: Real-time Chats updates
       socket.ev.on('chats.upsert', async (chats) => {
@@ -2219,20 +2263,48 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @param {Object} salesperson
    * @returns {Promise<boolean>}
    */
+  /**
+   * Boolean compatibility wrapper: true when a socket is connected or was started (pending open).
+   */
   async recoverSession(salesperson) {
+    const result = await this._recoverSessionDetailed(salesperson);
+    return result.outcome === 'connected' || result.outcome === 'pending' ||
+      (result.outcome === 'skipped' && result.reason === 'already_active');
+  }
+
+  /**
+   * Recovers one salesperson session and returns a privacy-safe outcome:
+   * { outcome: 'connected' | 'pending' | 'failed' | 'skipped', reason? }
+   */
+  async _recoverSessionDetailed(salesperson) {
     const { id: salespersonId, name: salespersonName, phone_number: salespersonPhone } = salesperson;
 
-    // Check if socket already exists or initialization is in flight to avoid duplicate sockets
-    if (this.pendingConnections.has(salespersonId)) {
-      console.log(`[Baileys][${salespersonName}] Connection initialization already pending, skipping duplicate recovery.`);
-      return true;
-    }
-    if (this.activeSessions.has(salespersonId)) {
-      const existing = this.activeSessions.get(salespersonId);
-      if (existing?.socket) {
-        console.log(`[Baileys][${salespersonName}] Session already active in memory, skipping duplicate socket.`);
-        return true;
+    // An in-flight connect owns this account. pendingConnections holds the initiate promise, which
+    // never awaits recovery, so awaiting it cannot form a self-await cycle. Use its real result.
+    const inFlight = this.pendingConnections.get(salespersonId);
+    if (inFlight) {
+      let waitTimer = null;
+      const timedOut = new Promise((resolve) => {
+        waitTimer = setTimeout(() => resolve(RECOVERY_WAIT_TIMED_OUT), this.recoveryPendingWaitMs);
+        if (typeof waitTimer.unref === 'function') waitTimer.unref();
+      });
+      const pendingResult = await Promise.race([Promise.resolve(inFlight).catch(() => null), timedOut]);
+      clearTimeout(waitTimer);
+      if (pendingResult === RECOVERY_WAIT_TIMED_OUT) {
+        // Connect still in progress: report pending, never claim connected, never block other accounts
+        return { outcome: 'pending', reason: 'pending_connect_wait_timeout' };
       }
+      if (!pendingResult || pendingResult.success === false) {
+        return { outcome: 'failed', reason: 'pending_connect_failed' };
+      }
+      if (pendingResult.status === 'Connected') return { outcome: 'connected' };
+      if (pendingResult.status === 'Waiting for QR Scan') return { outcome: 'skipped', reason: 'pairing_pending' };
+      return { outcome: 'pending' };
+    }
+    // Live socket already owned by this salesperson: do not create a duplicate socket
+    const existingSession = this.activeSessions.get(salespersonId);
+    if (existingSession?.socket && !existingSession.cancelled) {
+      return { outcome: 'skipped', reason: 'already_active' };
     }
 
     const sessionDir = this.getSessionDir(salespersonId);
@@ -2253,7 +2325,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         qrExpiresAt: null,
         message: 'No credentials found for recovery. Please initiate a new connection.',
       });
-      return false;
+      return { outcome: 'skipped', reason: 'no_credentials' };
     }
 
     try {
@@ -2267,7 +2339,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           console.warn(
             `[Baileys][${salespersonName}] Recovery blocked (${leaseCheck.errorCode}): ${leaseCheck.message}`
           );
-          return false;
+          return { outcome: 'skipped', reason: 'lease_blocked' };
         }
         recoverEpoch = leaseCheck.accountEpoch;
         recoverLeaseExpiresAtMs = leaseCheck.leaseExpiresAtMs;
@@ -2300,7 +2372,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           qrExpiresAt: null,
           message: 'Device not yet paired. Please initiate connection.',
         });
-        return false;
+        return { outcome: 'skipped', reason: 'unpaired_credentials' };
       }
 
       const recoveredPairedJid = authState.state.creds?.me?.id || dbSess?.paired_jid || null;
@@ -2369,7 +2441,17 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       this.activeSessions.set(salespersonId, sessionContext);
       this._startSessionLeaseRenewal(sessionContext);
       await this.spawnSocket(sessionContext);
-      return true;
+      // Outcome is only what the live session shows. A started socket is 'pending' until 'open'.
+      if (sessionContext.status === 'Connected') return { outcome: 'connected' };
+      if (
+        sessionContext.socket &&
+        !sessionContext.cancelled &&
+        this.activeSessions.get(salespersonId) === sessionContext &&
+        sessionContext.status !== 'Error'
+      ) {
+        return { outcome: 'pending' };
+      }
+      return { outcome: 'failed', reason: 'socket_not_started' };
     } catch (err) {
       console.error(`[Baileys][${salespersonName}] Corrupt/invalid credentials during recovery:`, err.message);
       // Safe handling of corrupt credentials: do not crash server!
@@ -2382,7 +2464,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         qrExpiresAt: null,
         message: `Session recovery failed: ${err.message}`,
       });
-      return false;
+      return { outcome: 'failed', reason: 'auth_load_error' };
     }
   }
 
@@ -2403,7 +2485,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       return { recovered: 0, total: 0 };
     }
 
-    let recovered = 0;
+    const summary = { eligible: activeSessions.length, attempted: 0, connected: 0, pending: 0, failed: 0, skipped: 0 };
+    const skipReasons = {};
+    const failReasons = {};
     for (const session of activeSessions) {
       const salesperson = {
         id: session.salesperson_id,
@@ -2412,11 +2496,32 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         is_active: session.salesperson_is_active,
       };
 
-      const success = await this.recoverSession(salesperson);
-      if (success) recovered++;
+      summary.attempted++;
+      const result = await this._recoverSessionDetailed(salesperson);
+      if (result.outcome === 'connected') summary.connected++;
+      else if (result.outcome === 'pending') summary.pending++;
+      else if (result.outcome === 'skipped') {
+        summary.skipped++;
+        const reason = result.reason || 'unknown';
+        skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+      } else {
+        summary.failed++;
+        const reason = result.reason || 'unknown';
+        failReasons[reason] = (failReasons[reason] || 0) + 1;
+      }
     }
 
-    return { recovered, total: activeSessions.length };
+    // Privacy-safe: counts and enum-like reason tokens only (no ids, phones, JIDs or names)
+    console.log(`[Baileys] Startup recovery summary: ${JSON.stringify({ ...summary, skipReasons, failReasons })}`);
+    liveDiag.diag('recovery_summary', summary);
+
+    return {
+      recovered: summary.connected + summary.pending,
+      total: summary.eligible,
+      ...summary,
+      skipReasons,
+      failReasons,
+    };
   }
 
   /**

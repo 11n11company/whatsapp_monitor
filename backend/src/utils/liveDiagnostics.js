@@ -13,6 +13,9 @@ const ALLOWED_KEYS = new Set([
   'messageType', 'priority', 'ok', 'durMs', 'recipients', 'staged', 'persisted', 'dedup', 'code',
   'connection', 'wsState', 'reconnectAttempt', 'status', 'lastLiveAgeMs', 'lastPersistAgeMs',
   'spoolPending', 'mediaQueueDepth', 'accountEpoch', 'sessions', 'queueDepth',
+  'socketPresent', 'transportState', 'isBuffering', 'lastUpsertAgeMs', 'listenerRegistered',
+  'connectionGeneration', 'pendingConnection',
+  'eligible', 'attempted', 'connected', 'pending', 'failed', 'skipped',
 ]);
 const TOKEN_RE = /^[A-Za-z0-9_.:-]{1,40}$/;
 const UUID_PREFIX_RE = /^[0-9a-f-]{8,36}$/i;
