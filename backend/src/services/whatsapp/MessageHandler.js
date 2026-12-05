@@ -75,6 +75,18 @@ function getHistoryBatchSize() {
   return config.historySync?.batchSize || 100;
 }
 
+/**
+ * WA_INITIAL_CUSTOMER_LIMIT: how many most-recently-active individual customers the FIRST history import keeps.
+ * Default 3; 0 disables the limit. Invalid values fall back to the default.
+ */
+function getInitialCustomerLimit() {
+  const raw = process.env.WA_INITIAL_CUSTOMER_LIMIT;
+  if (raw === undefined || raw === '') return 3;
+  const parsed = parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 3;
+  return Math.min(parsed, 100);
+}
+
 function classifySqlOperation(sqlText = '') {
   const s = String(sqlText).toLowerCase().replace(/\s+/g, ' ').trim();
   if (s === 'begin' || s === 'commit' || s === 'rollback') return 'transactionControlQueries';
@@ -1539,6 +1551,78 @@ class MessageHandler {
    * Compacts raw payload first, then runs the bounded batch pipeline.
    */
   /**
+   * First-connection customer limit (WA_INITIAL_CUSTOMER_LIMIT). Runs BEFORE normalization/DB writes, so
+   * excluded messages never create customers, rows, or media downloads.
+   * - Decided once per salesperson and persisted (whatsapp_sessions.initial_customer_selection).
+   * - Only individual chats (groups/broadcasts excluded) are candidates; top N by most recent message.
+   * - A salesperson that already has individual customers is never limited (existing data preserved).
+   * - Once the initial history run completes, status becomes 'completed' and reconnects are never limited.
+   */
+  /**
+   * True while the first-connection import is in progress. Contact/chat metadata may then update
+   * existing customers but must never create new customer rows.
+   */
+  static async _initialImportPending(salespersonId) {
+    if (getInitialCustomerLimit() <= 0 || !salespersonId) return false;
+    const selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
+    if (selection) return selection.status === 'pending';
+    // Not decided yet: a salesperson with no individual customers is a first connection, so lock now,
+    // before the first history chunk arrives. Existing salespersons are never locked.
+    return !(await CustomerModel.hasIndividualCustomers(salespersonId));
+  }
+
+  static async _applyInitialCustomerLimit(salespersonId, entries, sessionState) {
+    const limit = getInitialCustomerLimit();
+    if (limit <= 0 || !salespersonId) return entries;
+
+    let selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
+    if (selection && selection.status !== 'pending') return entries;
+
+    const isIndividual = (jid) => typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid'));
+
+    if (!selection) {
+      let candidate;
+      if (await CustomerModel.hasIndividualCustomers(salespersonId)) {
+        candidate = { status: 'skipped_existing_customers', decidedAt: new Date().toISOString() };
+      } else {
+        // Rank individual chats in this chunk by most recent message timestamp (first eligible chunk)
+        const latest = new Map();
+        for (const e of entries) {
+          const jid = e.rawMsg?.key?.remoteJid;
+          if (!isIndividual(jid)) continue;
+          const ts = Number(e.ts || 0);
+          if (!latest.has(jid) || latest.get(jid) < ts) latest.set(jid, ts);
+        }
+        if (latest.size === 0) {
+          // No individual chat in this chunk yet: decide on a later chunk; groups are never imported during the limit
+          return [];
+        }
+        const selectedJids = [...latest.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, limit)
+          .map(([jid]) => jid);
+        candidate = { status: 'pending', limit, selectedJids, decidedAt: new Date().toISOString() };
+        identityDiagnostic('initial_customer_selection', { status: 'pending', limit, candidates: latest.size, selected: selectedJids.length });
+      }
+      // Compare-and-set: concurrent chunks cannot each persist a different selection; the first writer wins
+      selection = await WhatsAppSessionModel.claimInitialCustomerSelection(salespersonId, candidate);
+      if (!selection) {
+        identityDiagnostic('initial_customer_selection', { status: 'no_session_row' });
+        return [];
+      }
+      if (selection.status !== 'pending') return entries;
+    }
+
+    const selected = new Set(selection.selectedJids || []);
+    const isSelected = (jid) =>
+      selected.has(jid) || selected.has(sessionState.lidToPn.get(jid)) || selected.has(sessionState.pnToLid.get(jid));
+
+    const kept = entries.filter((e) => isSelected(e.rawMsg?.key?.remoteJid));
+    identityDiagnostic('initial_customer_filter', { entriesIn: entries.length, entriesKept: kept.length });
+    return kept;
+  }
+
+  /**
    * Fill MISSING display names for existing individual customers from history/contact metadata.
    * Never creates rows, never replaces a valid name, never invents a name (sanitizer rejects JIDs/phones).
    */
@@ -1974,7 +2058,10 @@ class MessageHandler {
       const eligibleNormalized = [];
       let preChunkDuplicates = 0;
 
-      for (const entry of eligibleEntries) {
+      // Initial customer limit: filter BEFORE normalization, DB inserts and media download jobs
+      const limitedEntries = await this._applyInitialCustomerLimit(salespersonId, eligibleEntries, sessionState);
+
+      for (const entry of limitedEntries) {
         const normalized = this.normalizeMessage(normalizedContext, entry.rawMsg);
         if (!normalized) {
           failedRowsCount++;
@@ -2210,6 +2297,18 @@ class MessageHandler {
       historySyncCompleted = false;
       historyCoverage = 'partial';
       finalStatus = 'Syncing recent history (partial)';
+    }
+
+    // Initial import finished: freeze the limit so future reconnects/history runs are never limited again
+    if (historySyncCompleted) {
+      try {
+        const sel = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
+        if (sel?.status === 'pending') {
+          await WhatsAppSessionModel.setInitialCustomerSelection(salespersonId, { ...sel, status: 'completed', completedAt: new Date().toISOString() });
+        }
+      } catch (err) {
+        identityDiagnostic('initial_customer_selection_complete_failed', { code: err.code || 'unknown' });
+      }
     }
 
     cum.lastSyncAt = new Date().toISOString();
@@ -2796,6 +2895,7 @@ class MessageHandler {
   static async handleChatsUpsert(context, chats) {
     if (!Array.isArray(chats)) return;
     const { salespersonId, socket } = context;
+    const importLocked = await this._initialImportPending(salespersonId);
 
     for (const chat of chats) {
       if (!chat || !chat.id || chat.id === 'status@broadcast') continue;
@@ -2819,6 +2919,9 @@ class MessageHandler {
       }
 
       try {
+        // Initial import in progress: chat metadata may update existing customers only, never create rows
+        if (importLocked && !(await CustomerModel.findBySalespersonAndWhatsAppId(salespersonId, jid))) continue;
+
         const customer = await CustomerModel.upsert({
           salespersonId,
           whatsappId: jid,
@@ -2854,6 +2957,7 @@ class MessageHandler {
   static async handleContactsUpsert(context, contacts) {
     if (!Array.isArray(contacts)) return;
     const { salespersonId } = context;
+    const importLocked = await this._initialImportPending(salespersonId);
 
     for (const contact of contacts) {
       if (!contact || !contact.id || contact.id === 'status@broadcast') continue;
@@ -2896,6 +3000,9 @@ class MessageHandler {
             await reconcileCandidateNames(salespersonId, [identity.row], displayName, cleanPhone);
             continue;
           }
+
+          // Initial import in progress: contact metadata may fill existing customers only, never create rows
+          if (importLocked && !identity?.row) continue;
 
           const customer = await CustomerModel.upsert({
             salespersonId,

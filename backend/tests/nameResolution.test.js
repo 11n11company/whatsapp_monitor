@@ -72,6 +72,11 @@ async function run() {
        VALUES ($1, 'name-test', $2, true, 'Connected')`,
       [salespersonId, salespersonPhone]
     );
+    // A connected salesperson always has a session row (the initial-limit decision is stored there)
+    await db.query(
+      `INSERT INTO whatsapp_sessions (salesperson_id, status, provider, is_demo) VALUES ($1, 'Connected', 'baileys', false)`,
+      [salespersonId]
+    );
 
     // Pre-existing customers (from an earlier sync): one unnamed (phone as name), one with a real name
     await CustomerModel.upsert({ salespersonId, whatsappId: UNNAMED_JID, phoneNumber: '+919999100001', displayName: '+919999100001' });

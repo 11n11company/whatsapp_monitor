@@ -1,3 +1,5 @@
+// Phase 3 history-policy suite: exercises full history volume, so the first-connection customer limit is disabled here.
+process.env.WA_INITIAL_CUSTOMER_LIMIT = process.env.WA_INITIAL_CUSTOMER_LIMIT || "0";
 /**
  * Phase 3 Verification Suite: Restricted 72-Hour WhatsApp History Synchronization
  *

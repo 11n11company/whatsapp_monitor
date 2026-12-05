@@ -1,3 +1,5 @@
+// Bulk-persistence suite: exercises full history volume, so the first-connection customer limit is disabled here.
+process.env.WA_INITIAL_CUSTOMER_LIMIT = process.env.WA_INITIAL_CUSTOMER_LIMIT || "0";
 /**
  * Phase 7B: Durable History Recovery, Atomic Worker Leases, Ambiguous Commit Reconciliation,
  * Media Recovery, SSE Completeness, Real Process SIGKILL/SIGTERM Crash Recovery & EXPLAIN ANALYZE

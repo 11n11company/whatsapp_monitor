@@ -23,6 +23,47 @@ class WhatsAppSessionModel {
   }
 
   /**
+   * One-time initial customer selection (NULL until decided). See WA_INITIAL_CUSTOMER_LIMIT.
+   * @returns {Promise<Object|null>}
+   */
+  static async getInitialCustomerSelection(salespersonId) {
+    const result = await db.query(
+      'SELECT initial_customer_selection FROM whatsapp_sessions WHERE salesperson_id = $1',
+      [salespersonId]
+    );
+    return result.rows[0]?.initial_customer_selection || null;
+  }
+
+  /**
+   * Compare-and-set: writes the selection only while it is still NULL, then returns the STORED selection
+   * (ours or one a concurrent chunk already won). Returns null when the session row does not exist.
+   */
+  static async claimInitialCustomerSelection(salespersonId, selection) {
+    const claimed = await db.query(
+      `UPDATE whatsapp_sessions
+         SET initial_customer_selection = $2::jsonb, updated_at = CURRENT_TIMESTAMP
+       WHERE salesperson_id = $1 AND initial_customer_selection IS NULL
+       RETURNING initial_customer_selection`,
+      [salespersonId, JSON.stringify(selection)]
+    );
+    if (claimed.rows[0]) return claimed.rows[0].initial_customer_selection;
+    const existing = await db.query(
+      'SELECT initial_customer_selection FROM whatsapp_sessions WHERE salesperson_id = $1',
+      [salespersonId]
+    );
+    return existing.rows[0]?.initial_customer_selection || null;
+  }
+
+  static async setInitialCustomerSelection(salespersonId, selection) {
+    await db.query(
+      `UPDATE whatsapp_sessions
+         SET initial_customer_selection = $2::jsonb, updated_at = CURRENT_TIMESTAMP
+       WHERE salesperson_id = $1`,
+      [salespersonId, JSON.stringify(selection)]
+    );
+  }
+
+  /**
    * Atomically bump account_epoch for a salesperson on authorized QR reset / logout / account swap.
    */
   static async bumpAccountEpoch(salespersonId, { clearPairedJid = false, pairedJid = undefined } = {}) {

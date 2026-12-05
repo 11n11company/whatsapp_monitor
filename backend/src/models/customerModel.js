@@ -484,6 +484,19 @@ class CustomerModel {
   }
 
   /**
+   * True when the salesperson already has at least one individual customer (used to detect a first connection).
+   */
+  static async hasIndividualCustomers(salespersonId) {
+    const { rows } = await db.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM customers WHERE salesperson_id = $1 AND contact_type = 'individual'
+       ) AS has_customers;`,
+      [salespersonId]
+    );
+    return Boolean(rows[0]?.has_customers);
+  }
+
+  /**
    * Bulk fill MISSING display names (one UPDATE, no inserts). Only rows whose name is NULL, blank,
    * equal to the phone number, or a raw JID are touched; valid existing names are never replaced.
    * @param {string} salespersonId
