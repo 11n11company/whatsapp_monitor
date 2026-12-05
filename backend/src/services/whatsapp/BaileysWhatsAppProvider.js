@@ -14,6 +14,8 @@ const SalespersonModel = require('../../models/salespersonModel');
 const db = require('../../config/db');
 const perfLogger = require('../../utils/perfLogger');
 const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
+// Accurate sync states; 'delayed' is shown after this long without any history event (recovery timeout unchanged).
+const HISTORY_DELAYED_STATUS_MS = 30000;
 const liveDiag = require('../../utils/liveDiagnostics');
 const config = require('../../config/env');
 const { LeaseRetryScheduler } = require('./LeaseRetryScheduler');
@@ -110,6 +112,55 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   /**
    * Starts the bounded wait for the first history event. Expiry reports the real state instead of 'pending' forever.
    */
+  /** Emits an accurate per-account sync state to the UI (no misleading pending text). */
+  _setSyncStatus(sessionContext, status, salespersonId) {
+    if (!sessionContext || sessionContext.cancelled || sessionContext.syncStatus === status) return;
+    sessionContext.syncStatus = status;
+    MessageHandler.getEventBus().emit('connection:status', {
+      type: 'connection_status',
+      salespersonId,
+      status: sessionContext.status || 'Connected',
+      syncStatus: status,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  _armDelayedHistoryStatus(sessionContext, salespersonId) {
+    if (sessionContext.historyDelayTimer) clearTimeout(sessionContext.historyDelayTimer);
+    sessionContext.historyDelayTimer = setTimeout(() => {
+      sessionContext.historyDelayTimer = null;
+      if (sessionContext.historyReceivedAt || sessionContext.historySyncCompleted || sessionContext.cancelled) return;
+      this._setSyncStatus(sessionContext, 'Waiting for history (delayed)', salespersonId);
+    }, HISTORY_DELAYED_STATUS_MS);
+    if (typeof sessionContext.historyDelayTimer.unref === 'function') sessionContext.historyDelayTimer.unref();
+  }
+
+  /**
+   * Diagnostic only: records whether Baileys' event buffer is active at socket open. No flush is performed:
+   * the buffer that delays history starts later (on receivedPendingNotifications), after 'open', so an
+   * open-time flush cannot release it and would only interfere with Baileys' buffering contract.
+   */
+  _logBufferStateAtOpen(sessionContext, salespersonId) {
+    try {
+      perfLogger.logPerf('wa.history.buffer_state_at_open', {
+        acct: opaqueAccountId(salespersonId),
+        buffering: sessionContext.socket?.ev?.isBuffering?.() === true,
+        sinceOpenMs: 0,
+      });
+    } catch {
+      // diagnostics must never affect the connection
+    }
+  }
+
+  /** Clears both history timers. Called on every teardown so stale callbacks cannot run. */
+  _clearHistoryTimers(sessionContext) {
+    if (!sessionContext) return;
+    if (sessionContext.historyDelayTimer) clearTimeout(sessionContext.historyDelayTimer);
+    if (sessionContext.historyTimer) clearTimeout(sessionContext.historyTimer);
+    sessionContext.historyDelayTimer = null;
+    sessionContext.historyTimer = null;
+  }
+
   _armHistoryTimeout(sessionContext) {
     if (sessionContext.historyTimer) clearTimeout(sessionContext.historyTimer);
     sessionContext.historyTimer = null;
@@ -412,7 +463,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   _evictLostOwnershipSession(sessionContext, reasonMessage, errorCode = 'SESSION_LEASE_LOST') {
     if (!sessionContext || sessionContext.cancelled) return;
     const salespersonId = sessionContext.salespersonId;
-    sessionContext.cancelled = true;
+    sessionContext.cancelled = true; this._clearHistoryTimers(sessionContext);
     clearTimeout(sessionContext.reconnectTimer);
     this._leaseRetry.cancel(salespersonId);
     this._stopSessionLeaseRenewal(sessionContext);
@@ -672,7 +723,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         isRealConnection: true,
         qrCode: null,
         qrExpiresAt: null,
-        syncStatus: existing.syncStatus || 'Initial sync pending',
+        syncStatus: existing.syncStatus || 'Waiting for history',
         syncProgress: existing.syncProgress || null,
         transportConnected: existing.transportConnected ?? true,
         credentialsPersisted: existing.credentialsPersisted ?? true,
@@ -717,7 +768,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     // If an explicit force reset is requested while an init is pending, cancel old init and wait for release
     if (inFlight && forceReset) {
       if (existing) {
-        existing.cancelled = true;
+        existing.cancelled = true; this._clearHistoryTimers(existing);
         clearTimeout(existing.reconnectTimer);
         existing.resolveInitialWait?.({ type: 'cancelled' });
         this.disposeSocket(existing);
@@ -747,7 +798,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     // Clean up any stale inactive/expired session socket
     const existing = this.activeSessions.get(salespersonId);
     if (existing) {
-      existing.cancelled = true;
+      existing.cancelled = true; this._clearHistoryTimers(existing);
       clearTimeout(existing.reconnectTimer);
       existing.resolveInitialWait?.({ type: 'superseded' });
       this.disposeSocket(existing);
@@ -952,7 +1003,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       // writes below the version already queued, or scheduleDatabaseStateSync drops them as stale.
       stateVersion: this.dbSyncQueues.get(salespersonId)?.latestVersion || 0,
       status: hasPairedCreds ? 'Connecting' : 'Initializing',
-      syncStatus: hasPairedCreds ? 'Initial sync pending' : 'Waiting for device pairing',
+      syncStatus: hasPairedCreds ? 'Waiting for history' : 'Waiting for device pairing',
       syncProgress: {
         messagesProcessed: 0,
         customersDiscovered: 0,
@@ -1260,6 +1311,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       socket.ev.on('messaging-history.set', async (history) => {
         if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         sessionContext.historyReceivedAt = Date.now();
+        if (sessionContext.historyDelayTimer) {
+          clearTimeout(sessionContext.historyDelayTimer);
+          sessionContext.historyDelayTimer = null;
+        }
+        this._setSyncStatus(sessionContext, 'Receiving history', salespersonId);
         if (sessionContext.historyTimer) {
           clearTimeout(sessionContext.historyTimer);
           sessionContext.historyTimer = null;
@@ -1550,10 +1606,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       const syncCompleted = Boolean(sessionContext.historySyncCompleted);
       const initialSyncStatus = syncCompleted
         ? 'Synchronization completed'
-        : (sessionContext.credPersistError ? 'Credential persistence failed' : 'Initial sync pending');
+        : (sessionContext.credPersistError ? 'Credential persistence failed' : 'Waiting for history');
 
       sessionContext.status = 'Connected';
       this._armHistoryTimeout(sessionContext);
+      this._armDelayedHistoryStatus(sessionContext, salespersonId);
       sessionContext.syncStatus = initialSyncStatus;
       sessionContext.isRealConnection = true;
       sessionContext.transportConnected = true;
@@ -1572,6 +1629,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Wake initiateConnection & emit SSE immediately without waiting for DB or history sync
       sessionContext.resolveInitialWait?.({ type: 'open' });
+      this._logBufferStateAtOpen(sessionContext, salespersonId);
 
       eventBus.emit('connection:status', {
         type: 'connection_status',
@@ -2248,7 +2306,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     }
 
     if (session) {
-      session.cancelled = true;
+      session.cancelled = true; this._clearHistoryTimers(session);
       clearTimeout(session.reconnectTimer);
       session.resolveInitialWait?.({ type: 'refresh' });
       this.disposeSocket(session);
@@ -2269,7 +2327,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     MessageHandler.clearSessionIdentityCache?.(salespersonId);
     const session = this.activeSessions.get(salespersonId);
     if (session) {
-      session.cancelled = true;
+      session.cancelled = true; this._clearHistoryTimers(session);
       clearTimeout(session.reconnectTimer);
       session.resolveInitialWait?.({ type: 'disconnected' });
       session.syncListenerUnsubscribe?.();
@@ -2439,7 +2497,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         pairedJid: recoveredPairedJid,
         stateVersion: 0,
         status: 'Connecting',
-        syncStatus: 'Initial sync pending',
+        syncStatus: 'Waiting for history',
         syncProgress: {
           messagesProcessed: 0,
           customersDiscovered: 0,
@@ -2633,7 +2691,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     MessageHandler.clearSessionIdentityCache?.(salespersonId);
     const session = this.activeSessions.get(salespersonId);
     if (session) {
-      session.cancelled = true;
+      session.cancelled = true; this._clearHistoryTimers(session);
       clearTimeout(session.reconnectTimer);
       session.resolveInitialWait?.({ type: 'purged' });
       session.syncListenerUnsubscribe?.();
@@ -2665,7 +2723,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const activeIds = Array.from(this.activeSessions.keys());
     console.log(`[Baileys] Shutting down ${this.activeSessions.size} active WhatsApp sockets...`);
     for (const [, session] of this.activeSessions.entries()) {
-      session.cancelled = true;
+      session.cancelled = true; this._clearHistoryTimers(session);
       clearTimeout(session.reconnectTimer);
       this._stopSessionLeaseRenewal(session);
       session.resolveInitialWait?.({ type: 'shutdown' });

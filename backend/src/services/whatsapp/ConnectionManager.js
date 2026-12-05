@@ -108,7 +108,7 @@ class ConnectionManager {
     }
 
     const effectiveSyncStatus = (dbSession?.sync_status === 'Waiting for device pairing' && liveStatus.status === 'Connected')
-      ? (liveStatus.syncStatus || 'Initial sync pending')
+      ? (liveStatus.syncStatus || 'Waiting for history')
       : (dbSession?.sync_status || liveStatus.syncStatus || 'Waiting for device pairing');
 
     return {
@@ -151,7 +151,7 @@ class ConnectionManager {
         if (pendingJobs > 0) {
           syncProgress.historySyncCompleted = false;
           syncProgress.historyCoverage = 'partial';
-          syncStatus = 'Synchronizing recent messages';
+          syncStatus = 'Processing history';
         }
       }
     } catch {

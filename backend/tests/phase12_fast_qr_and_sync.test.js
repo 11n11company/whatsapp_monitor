@@ -27,6 +27,8 @@ const http = require('http');
 const app = require('../src/app');
 const db = require('../src/config/db');
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
+// Unique synthetic phone per run (phone_number is unique in salespersons).
+function synthPhone() { return '+1555' + String(Math.floor(1000000 + Math.random() * 8999999)); }
 assertSafeTestDatabase();
 const config = require('../src/config/env');
 const CustomerModel = require('../src/models/customerModel');
@@ -60,7 +62,7 @@ async function runPhase12Tests() {
   const repContext = {
     salespersonId,
     salespersonName: 'Test Salesperson',
-    salespersonPhone: '+15550000000',
+    salespersonPhone: synthPhone(),
   };
 
   try {
@@ -69,7 +71,7 @@ async function runPhase12Tests() {
       `INSERT INTO salespersons (id, name, phone_number, is_active, connection_status)
        VALUES ($1, $2, $3, true, 'Connected')
        ON CONFLICT (id) DO UPDATE SET is_active = true, connection_status = 'Connected';`,
-      [salespersonId, 'Test Salesperson', '+15550000000']
+      [salespersonId, 'Test Salesperson', synthPhone()]
     );
 
     // 2. Clean previous test messages and customers for clean test run
@@ -318,6 +320,7 @@ async function runPhase12Tests() {
     // Clean up test data
     await db.query(`DELETE FROM messages WHERE salesperson_id = $1;`, [salespersonId]);
     await db.query(`DELETE FROM customers WHERE salesperson_id = $1;`, [salespersonId]);
+    await db.query(`DELETE FROM salespersons WHERE id = $1;`, [salespersonId]);
 
     console.log('\n======================================================================');
     console.log(`  Phase 12 Test Summary: Passed: ${passed} | Failed: ${failed}`);

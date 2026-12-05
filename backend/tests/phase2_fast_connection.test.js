@@ -441,7 +441,7 @@ async function runPhase2Tests() {
     const openEvt = receivedSSE.find((e) => e.status === 'Connected');
     assert('13. QR SSE emitted immediately despite 200ms slow DB', Boolean(qrEvt) && qrSseMs < 50, `qrSseMs=${qrSseMs}`);
     assert('14. Connected SSE emitted immediately despite 200ms slow DB', Boolean(openEvt) && openSseMs < 50, `openSseMs=${openSseMs}`);
-    assert('14b. Connected does NOT report history sync complete on open (syncStatus=Initial sync pending)', openEvt?.syncStatus === 'Initial sync pending' && ctx5.historySyncCompleted === false);
+    assert('14b. Connected does NOT report history sync complete on open (syncStatus=Waiting for history)', openEvt?.syncStatus === 'Waiting for history' && ctx5.historySyncCompleted === false);
     assert('15. Stale socket close event was ignored (status remained Connected)', ctx5.status === 'Connected');
     assert('16. Out-of-order / final DB state converged cleanly to Connected without old QR overwriting last', dbWritesOrder[dbWritesOrder.length - 1] === 'Connected', `writes=${dbWritesOrder.join(' -> ')}`);
     assert('17. DB persistence failure recovered cleanly via bounded retry & reconciled', ctx5.dbSyncStatus === 'synced' && ctx5.lastDbSyncError === null);

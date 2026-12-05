@@ -2146,6 +2146,17 @@ class MessageHandler {
     return !(await CustomerModel.hasIndividualCustomers(salespersonId));
   }
 
+  /**
+   * Import gate state. While the first-connection import is pending, only selectedJids may create customer rows.
+   * Reads the selection once per handler call (not per chat/contact).
+   */
+  static async _initialImportState(salespersonId) {
+    const locked = await this._initialImportPending(salespersonId);
+    if (!locked) return { locked: false, selected: new Set() };
+    const sel = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId).catch(() => null);
+    return { locked: true, selected: new Set(sel?.selectedJids || []) };
+  }
+
   static async _applyInitialCustomerLimit(salespersonId, entries, sessionState) {
     const limit = getInitialCustomerLimit();
     if (limit <= 0 || !salespersonId) return entries;
@@ -2740,8 +2751,12 @@ class MessageHandler {
         }
 
         // POST-COMMIT ONLY: Emit SSE events & enqueue bounded background media downloads
+        const batchCommittedAt = Date.now();
         for (const item of batchOutcome.committedEmissions) {
           messageEvents.emit('message', item.normalized);
+          if (item === batchOutcome.committedEmissions[0]) {
+            perfLogger.logPerf('wa.history.commit_to_sse_ms', { acct: opaqueAccountId(salespersonId), ms: Date.now() - batchCommittedAt, batchSize: batchOutcome.committedEmissions.length });
+          }
           const ssePayload = {
             type: 'new_message',
             isHistorical: true,
@@ -2801,14 +2816,14 @@ class MessageHandler {
             historySyncMode: syncMode,
             lastSyncAt: new Date().toISOString(),
             error: failedBatchesCount > 0 ? 'Encountered write failures in history batch' : null,
-            status: 'Synchronizing recent messages',
+            status: 'Processing history',
           };
           dbOpCounter.inc();
-          await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Synchronizing recent messages', snapshotProgress);
+          await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Processing history', snapshotProgress);
           messageEvents.emit('sync:progress', {
             type: 'sync_progress',
             salespersonId,
-            status: 'Synchronizing recent messages',
+            status: 'Processing history',
             historySyncCompleted: false,
             progress: snapshotProgress,
             timestamp: new Date().toISOString(),
@@ -2875,7 +2890,7 @@ class MessageHandler {
     } else if (hasUnfinishedBacklog) {
       historySyncCompleted = false;
       historyCoverage = 'partial';
-      finalStatus = 'Synchronizing recent messages';
+      finalStatus = 'Processing history';
     } else if (hasExplicitRecentComplete || (isStandaloneInvocation && recentMessages.length > 0)) {
       historySyncCompleted = true;
       historyCoverage = cum.messagesWithinWindow > 0 || messagesSaved > 0 ? 'complete' : 'no_recent_messages';
@@ -3549,7 +3564,8 @@ class MessageHandler {
   static async handleChatsUpsert(context, chats) {
     if (!Array.isArray(chats)) return;
     const { salespersonId, socket } = context;
-    const importLocked = await this._initialImportPending(salespersonId);
+    const importState = await this._initialImportState(salespersonId);
+    const importLocked = importState.locked;
 
     for (const chat of chats) {
       if (!chat || !chat.id || chat.id === 'status@broadcast') continue;
@@ -3574,7 +3590,8 @@ class MessageHandler {
 
       try {
         // Initial import in progress: chat metadata may update existing customers only, never create rows
-        if (importLocked && !(await CustomerModel.findBySalespersonAndWhatsAppId(salespersonId, jid))) continue;
+        // selectedJids (the capped first-connection customers) may create rows; everyone else may not
+        if (importLocked && !importState.selected.has(jid) && !(await CustomerModel.findBySalespersonAndWhatsAppId(salespersonId, jid))) continue;
 
         const customer = await CustomerModel.upsert({
           salespersonId,
@@ -3611,7 +3628,8 @@ class MessageHandler {
   static async handleContactsUpsert(context, contacts) {
     if (!Array.isArray(contacts)) return;
     const { salespersonId } = context;
-    const importLocked = await this._initialImportPending(salespersonId);
+    const importState = await this._initialImportState(salespersonId);
+    const importLocked = importState.locked;
 
     for (const contact of contacts) {
       if (!contact || !contact.id || contact.id === 'status@broadcast') continue;
@@ -3656,7 +3674,8 @@ class MessageHandler {
           }
 
           // Initial import in progress: contact metadata may fill existing customers only, never create rows
-          if (importLocked && !identity?.row) continue;
+          // selectedJids (the capped first-connection customers) may create rows; everyone else may not
+          if (importLocked && !importState.selected.has(jid) && !identity?.row) continue;
 
           const customer = await CustomerModel.upsert({
             salespersonId,
