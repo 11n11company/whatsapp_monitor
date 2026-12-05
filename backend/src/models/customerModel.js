@@ -410,6 +410,80 @@ class CustomerModel {
   }
 
   /**
+   * Find existing individual customer rows matching any VERIFIED identifier (WhatsApp JID, LID, phone).
+   * Display names are never used for matching.
+   */
+  static async findIdentityMatches(salespersonId, { whatsappId = null, lidJid = null, phoneNumber = null } = {}, client = null) {
+    const { rows } = await this.findByIdentitiesBatch(
+      salespersonId,
+      {
+        whatsappIds: whatsappId ? [whatsappId] : [],
+        lidJids: lidJid ? [lidJid] : [],
+        phoneNumbers: phoneNumber ? [phoneNumber] : [],
+      },
+      client
+    );
+    return rows.filter((r) => r.contact_type !== 'group');
+  }
+
+  /**
+   * Adopt a verified WhatsApp JID onto an existing customer row (same row id, so conversations and
+   * messages stay linked). Refuses when another row already owns this JID or when a verified
+   * LID/phone on the row conflicts with the incoming identifiers.
+   */
+  static async adoptWhatsAppId(salespersonId, customerId, whatsappId, { phoneNumber = null, lidJid = null } = {}, client = null) {
+    const { rows } = await db.query(
+      `UPDATE customers
+         SET whatsapp_id = $3::varchar,
+             phone_number = COALESCE($4::varchar, phone_number),
+             lid_jid = COALESCE($5::varchar, lid_jid),
+             updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1::uuid AND salesperson_id = $2::uuid
+         AND contact_type = 'individual'
+         AND (phone_number IS NULL OR $4::varchar IS NULL OR phone_number = $4::varchar)
+         AND (lid_jid IS NULL OR $5::varchar IS NULL OR lid_jid = $5::varchar)
+         AND NOT EXISTS (
+           SELECT 1 FROM customers c2
+           WHERE c2.salesperson_id = $2::uuid AND c2.whatsapp_id = $3::varchar
+         )
+       RETURNING id, salesperson_id, whatsapp_id, phone_number, display_name,
+                 contact_type, group_subject, lid_jid, profile_picture_url,
+                 last_contact_update, created_at, updated_at;`,
+      [customerId, salespersonId, whatsappId, phoneNumber, lidJid],
+      client
+    );
+    return rows[0] || null;
+  }
+
+  /**
+   * Fill a display name ONLY when the row has no real name (empty, phone-number or JID placeholder).
+   * Existing real names are never overwritten here.
+   */
+  static async fillMissingDisplayName(salespersonId, customerId, displayName, phoneNumber = null, client = null) {
+    const cleanName = sanitizeDisplayName(displayName, phoneNumber);
+    if (!cleanName) return null;
+    const { rows } = await db.query(
+      `UPDATE customers
+         SET display_name = $3::varchar,
+             last_contact_update = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1::uuid AND salesperson_id = $2::uuid
+         AND (
+           display_name IS NULL
+           OR TRIM(display_name) = ''
+           OR display_name = phone_number
+           OR display_name LIKE '%@%'
+         )
+       RETURNING id, salesperson_id, whatsapp_id, phone_number, display_name,
+                 contact_type, group_subject, lid_jid, profile_picture_url,
+                 last_contact_update, created_at, updated_at;`,
+      [customerId, salespersonId, cleanName],
+      client
+    );
+    return rows[0] || null;
+  }
+
+  /**
    * Store or update a WhatsApp LID to Phone JID mapping
    * @param {string} salespersonId
    * @param {string} lidJid
@@ -427,7 +501,8 @@ class CustomerModel {
       `;
       await db.query(queryText, [salespersonId, lidJid, phoneJid]);
     } catch (err) {
-      console.warn('[CustomerModel] storeLidMapping notice:', err.message);
+      // Log only the error class, never the JIDs embedded in pg error details
+      console.warn('[CustomerModel] storeLidMapping failed:', err.code || 'unknown_error');
     }
   }
 

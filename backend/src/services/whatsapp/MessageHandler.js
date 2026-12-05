@@ -342,6 +342,93 @@ function extractCleanPhone(jid) {
 }
 
 /**
+ * Sanitized identity diagnostics: only event names, counts and short error codes are logged.
+ * Never JIDs, phone numbers or display names.
+ */
+function identityDiagnostic(event, fields = {}) {
+  const safe = {};
+  for (const [key, value] of Object.entries(fields)) {
+    safe[key] = typeof value === 'number' || typeof value === 'boolean' ? value : String(value).slice(0, 40);
+  }
+  console.warn(`[Identity] ${event}`, JSON.stringify(safe));
+}
+
+/**
+ * Resolve an existing customer for a contact using VERIFIED identifiers only (JID, LID, phone).
+ * - exact whatsapp_id match            -> use that row
+ * - one verified match, no conflicts    -> adopt the JID onto that row (no new row, no lost messages)
+ * - several distinct candidate rows     -> ambiguous: caller must not create another row
+ * - no match                            -> null (caller creates the row)
+ */
+async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }) {
+  const matches = await CustomerModel.findIdentityMatches(salespersonId, {
+    whatsappId: jid,
+    lidJid,
+    phoneNumber: cleanPhone,
+  });
+
+  const exact = matches.find((r) => r.whatsapp_id === jid);
+  if (exact) {
+    // Verified identifiers must agree with the row, otherwise nothing is written
+    const lidConflict = Boolean(exact.lid_jid && lidJid && exact.lid_jid !== lidJid);
+    const phoneConflict = Boolean(exact.phone_number && cleanPhone && exact.phone_number !== cleanPhone);
+    if (lidConflict || phoneConflict) {
+      identityDiagnostic('identity_conflict', { lidConflict, phoneConflict });
+      return { row: null, ambiguous: true, candidates: [] };
+    }
+    return { row: exact, adopted: false, candidates: matches.filter((r) => r.id !== exact.id) };
+  }
+
+  const candidates = [...new Map(matches.map((r) => [r.id, r])).values()];
+  if (candidates.length === 0) return null;
+
+  if (candidates.length > 1) {
+    identityDiagnostic('identity_ambiguous', { candidates: candidates.length });
+    return { row: null, ambiguous: true, candidates };
+  }
+
+  // Phone JID is the canonical key. A LID-form contact matching a phone-keyed row is the same
+  // person: use that row for names only, never re-key it back to the LID.
+  if (jid.endsWith('@lid') && !candidates[0].whatsapp_id.endsWith('@lid')) {
+    return { row: candidates[0], adopted: false, keyedElsewhere: true, candidates: [] };
+  }
+
+  const adopted = await CustomerModel.adoptWhatsAppId(salespersonId, candidates[0].id, jid, {
+    phoneNumber: cleanPhone,
+    lidJid,
+  });
+  if (adopted) {
+    identityDiagnostic('identity_adopted', { customerIdKnown: true });
+    return { row: adopted, adopted: true, candidates: [] };
+  }
+  identityDiagnostic('identity_adopt_skipped', { reason: 'owned_or_conflicting' });
+  return null;
+}
+
+/**
+ * Fill missing names on candidate rows that share a verified identifier, emitting SSE per changed row.
+ */
+async function reconcileCandidateNames(salespersonId, candidates, displayName, cleanPhone) {
+  if (!displayName) return;
+  for (const row of candidates) {
+    try {
+      const updated = await CustomerModel.fillMissingDisplayName(salespersonId, row.id, displayName, cleanPhone);
+      if (updated) {
+        messageEvents.emit('customer:updated', {
+          type: 'customer_updated',
+          salespersonId,
+          customerId: updated.id,
+          data: updated,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    } catch (err) {
+      identityDiagnostic('name_reconcile_failed', { code: err.code || 'unknown' });
+    }
+  }
+}
+
+/**
  * MessageHandler: Handles WhatsApp contacts, groups, LID resolution, and message persistence.
  */
 class MessageHandler {
@@ -2700,17 +2787,47 @@ class MessageHandler {
 
       if (displayName || cleanPhone) {
         try {
+          const lidJid = isLid ? jid : (contact.lid || null);
+
+          // 1. Resolve against verified identifiers BEFORE upserting, so one person never gets two rows
+          const identity = isGroup ? null : await resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone });
+
+          if (identity?.ambiguous) {
+            // Identifiers point at several rows (possibly conflicting): write nothing, create nothing
+            continue;
+          }
+
+          if (identity?.keyedElsewhere) {
+            // Same person already keyed by its phone JID: only fill names, never re-key
+            await reconcileCandidateNames(salespersonId, [identity.row], displayName, cleanPhone);
+            continue;
+          }
+
           const customer = await CustomerModel.upsert({
             salespersonId,
             whatsappId: jid,
             phoneNumber: cleanPhone,
             displayName,
             contactType: isGroup ? 'group' : 'individual',
-            lidJid: isLid ? jid : (contact.lid || null),
+            lidJid,
           });
 
+          // 2. Reconcile unnamed rows that share a verified identifier but a different JID key
+          if (identity?.candidates?.length) {
+            await reconcileCandidateNames(salespersonId, identity.candidates, displayName, cleanPhone);
+          }
+
           if (displayName && cleanPhone) {
-            await CustomerModel.updateDisplayNameByPhone(salespersonId, cleanPhone, displayName);
+            const reconciled = await CustomerModel.updateDisplayNameByPhone(salespersonId, cleanPhone, displayName);
+            if (reconciled && (!customer || reconciled.id !== customer.id)) {
+              messageEvents.emit('customer:updated', {
+                type: 'customer_updated',
+                salespersonId,
+                customerId: reconciled.id,
+                data: reconciled,
+                timestamp: new Date().toISOString(),
+              });
+            }
           }
 
           if (customer) {
@@ -2726,7 +2843,7 @@ class MessageHandler {
             }
           }
         } catch (err) {
-          // Silently continue
+          identityDiagnostic('contact_upsert_failed', { code: err.code || 'unknown' });
         }
       }
     }
