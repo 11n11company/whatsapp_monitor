@@ -7,7 +7,7 @@ class ConversationModel {
    * @param {string} customerId
    * @returns {Promise<Object>}
    */
-  static async findOrCreate(salespersonId, customerId) {
+  static async findOrCreate(salespersonId, customerId, client = null) {
     const queryText = `
       INSERT INTO conversations (salesperson_id, customer_id)
       VALUES ($1, $2)
@@ -16,7 +16,7 @@ class ConversationModel {
       RETURNING id, salesperson_id, customer_id, last_message_at, last_message_preview, created_at, updated_at;
     `;
 
-    const result = await db.query(queryText, [salespersonId, customerId]);
+    const result = await db.query(queryText, [salespersonId, customerId], client);
     return result.rows[0];
   }
 

@@ -39,6 +39,28 @@ function sanitizeDisplayName(rawName, phoneNumber = null, whatsappId = '') {
   return trimmed;
 }
 
+/**
+ * SQL predicate: may an incoming name from `srcExpr` replace the stored display name?
+ * - a placeholder (empty, phone, JID) is always replaceable
+ * - a saved contact name is always replaceable (legitimate contact renames)
+ * - a profile name replaces only a stored profile name (legacy/NULL source counts as saved-contact level)
+ */
+function nameReplaceableSql(table, srcExpr) {
+  return `(
+    ${table}.display_name IS NULL
+    OR TRIM(${table}.display_name) = ''
+    OR ${table}.display_name = ${table}.phone_number
+    OR ${table}.display_name LIKE '%@%'
+    OR ${srcExpr} = 'contact'
+    OR (${srcExpr} = 'profile' AND ${table}.display_name_source = 'profile')
+  )`;
+}
+
+const NAME_SOURCES = new Set(['contact', 'profile']);
+function normalizeNameSource(source) {
+  return NAME_SOURCES.has(source) ? source : 'profile';
+}
+
 class CustomerModel {
   static sanitizeDisplayName(rawName, phoneNumber = null, whatsappId = '') {
     return sanitizeDisplayName(rawName, phoneNumber, whatsappId);
@@ -66,7 +88,8 @@ class CustomerModel {
     groupSubject = null,
     lidJid = null,
     profilePictureUrl = null,
-  }) {
+    displayNameSource = 'profile',
+  }, client = null) {
     const isGroup = whatsappId.endsWith('@g.us') || contactType === 'group';
     const resolvedContactType = isGroup ? 'group' : 'individual';
     const cleanPhone = isGroup ? null : (phoneNumber || null);
@@ -87,17 +110,23 @@ class CustomerModel {
       INSERT INTO customers (
         salesperson_id, whatsapp_id, phone_number, display_name,
         contact_type, group_subject, lid_jid, profile_picture_url,
-        last_contact_update
+        display_name_source, last_contact_update
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::varchar, CURRENT_TIMESTAMP)
       ON CONFLICT (salesperson_id, whatsapp_id) DO UPDATE SET
         display_name = CASE
           -- If existing record already has a real name and new name is null/empty, keep existing
           WHEN $4 IS NULL OR TRIM($4) = '' THEN customers.display_name
           -- If new name is a raw JID or phone number, reject it and keep existing
           WHEN $4 LIKE '%@%' OR $4 = customers.phone_number THEN customers.display_name
-          -- Otherwise adopt the newer clean name
-          ELSE $4
+          -- Saved contact names replace; profile names never overwrite a saved name
+          WHEN ${nameReplaceableSql('customers', '$9::varchar')} THEN $4
+          ELSE customers.display_name
+        END,
+        display_name_source = CASE
+          WHEN $4 IS NULL OR TRIM($4) = '' OR $4 LIKE '%@%' OR $4 = customers.phone_number THEN customers.display_name_source
+          WHEN ${nameReplaceableSql('customers', '$9::varchar')} THEN $9::varchar
+          ELSE customers.display_name_source
         END,
         group_subject = COALESCE($6, customers.group_subject),
         phone_number = CASE
@@ -124,10 +153,61 @@ class CustomerModel {
       cleanGroupSubject,
       lidJid || null,
       profilePictureUrl || null,
+      cleanDisplayName ? normalizeNameSource(displayNameSource) : null,
     ];
 
-    const result = await db.query(queryText, params);
+    const result = await db.query(queryText, params, client);
     return result.rows[0];
+  }
+
+  /**
+   * Take transaction-scoped advisory locks for canonical identity keys (`phone:+91...`, `jid:...`).
+   * Keys are sorted so every path acquires them in the same order (no deadlocks). Must run inside a
+   * transaction. PN and LID chats that share a verified phone share the `phone:` lock.
+   */
+  static async acquireIdentityLocks(client, salespersonId, keys = []) {
+    if (!client) throw new Error('acquireIdentityLocks requires a transaction client');
+    const unique = [...new Set(keys.filter(Boolean))].sort();
+    for (const key of unique) {
+      await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));', [`${salespersonId}|${key}`], client);
+    }
+    return unique.length;
+  }
+
+  /**
+   * Late verified LID->PN mapping: attach the phone to a phone-less LID row, but only when no other row
+   * already owns that phone. Never merges rows; ambiguous cases are left for later consolidation.
+   */
+  static async attachLateLidMapping(salespersonId, lidJid, phoneJid, client = null) {
+    const digits = String(phoneJid || '').replace(/@.*$/, '').replace(/[^0-9]/g, '');
+    if (!digits) return 0;
+    const phone = `+${digits}`;
+    const result = await db.query(
+      `UPDATE customers c
+          SET phone_number = $3::varchar, updated_at = CURRENT_TIMESTAMP
+        WHERE c.salesperson_id = $1::uuid AND c.lid_jid = $2::varchar
+          AND c.contact_type = 'individual' AND c.phone_number IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM customers o
+            WHERE o.salesperson_id = $1::uuid AND o.phone_number = $3::varchar AND o.id <> c.id
+          );`,
+      [salespersonId, lidJid, phone],
+      client
+    );
+    return result.rowCount || 0;
+  }
+
+  /**
+   * Reverse lookup: the verified LID mapped to a phone JID (used so a PN chat finds a LID-keyed row).
+   */
+  static async findLidJidByPhoneJid(salespersonId, phoneJid, client = null) {
+    if (!salespersonId || !phoneJid) return null;
+    const result = await db.query(
+      'SELECT lid_jid FROM lid_mappings WHERE salesperson_id = $1 AND phone_jid = $2 LIMIT 1;',
+      [salespersonId, phoneJid],
+      client
+    );
+    return result.rows[0]?.lid_jid || null;
   }
 
   /**
@@ -205,6 +285,7 @@ class CustomerModel {
 
       const cleanLid = raw.lidJid ? String(raw.lidJid).slice(0, 100) : null;
       const cleanPic = raw.profilePictureUrl ? String(raw.profilePictureUrl) : null;
+      const cleanSource = cleanDisplayName ? normalizeNameSource(raw.displayNameSource) : null;
 
       const prev = dedupMap.get(waId);
       if (!prev) {
@@ -212,16 +293,20 @@ class CustomerModel {
           whatsappId: waId,
           phoneNumber: cleanPhone,
           displayName: cleanDisplayName,
+          displayNameSource: cleanSource,
           contactType: resolvedContactType,
           groupSubject: cleanGroupSubject,
           lidJid: cleanLid,
           profilePictureUrl: cleanPic,
         });
       } else {
+        // Within one batch the strongest name wins: a saved contact beats a profile name
+        const keepNew = cleanDisplayName && (!prev.displayName || cleanSource === 'contact' || prev.displayNameSource !== 'contact');
         dedupMap.set(waId, {
           whatsappId: waId,
           phoneNumber: prev.phoneNumber || cleanPhone,
-          displayName: cleanDisplayName || prev.displayName,
+          displayName: keepNew ? cleanDisplayName || prev.displayName : prev.displayName,
+          displayNameSource: keepNew && cleanDisplayName ? cleanSource : prev.displayNameSource,
           contactType: resolvedContactType,
           groupSubject: cleanGroupSubject || prev.groupSubject,
           lidJid: cleanLid || prev.lidJid,
@@ -240,8 +325,10 @@ class CustomerModel {
     const groupSubjects = [];
     const lidJids = [];
     const profilePictureUrls = [];
+    const displayNameSources = [];
 
     for (const item of deduped) {
+      displayNameSources.push(item.displayNameSource || null);
       whatsappIds.push(item.whatsappId);
       phoneNumbers.push(item.phoneNumber || null);
       displayNames.push(item.displayName || null);
@@ -255,7 +342,7 @@ class CustomerModel {
       INSERT INTO customers (
         salesperson_id, whatsapp_id, phone_number, display_name,
         contact_type, group_subject, lid_jid, profile_picture_url,
-        last_contact_update
+        display_name_source, last_contact_update
       )
       SELECT
         $1::uuid,
@@ -266,15 +353,22 @@ class CustomerModel {
         v.group_subject,
         v.lid_jid,
         v.profile_picture_url,
+        v.display_name_source,
         CURRENT_TIMESTAMP
       FROM UNNEST(
-        $2::varchar[], $3::varchar[], $4::varchar[], $5::varchar[], $6::varchar[], $7::varchar[], $8::text[]
-      ) AS v(whatsapp_id, phone_number, display_name, contact_type, group_subject, lid_jid, profile_picture_url)
+        $2::varchar[], $3::varchar[], $4::varchar[], $5::varchar[], $6::varchar[], $7::varchar[], $8::text[], $9::varchar[]
+      ) AS v(whatsapp_id, phone_number, display_name, contact_type, group_subject, lid_jid, profile_picture_url, display_name_source)
       ON CONFLICT (salesperson_id, whatsapp_id) DO UPDATE SET
         display_name = CASE
           WHEN EXCLUDED.display_name IS NULL OR TRIM(EXCLUDED.display_name) = '' THEN customers.display_name
           WHEN EXCLUDED.display_name LIKE '%@%' OR EXCLUDED.display_name = customers.phone_number THEN customers.display_name
-          ELSE EXCLUDED.display_name
+          WHEN ${nameReplaceableSql('customers', 'EXCLUDED.display_name_source')} THEN EXCLUDED.display_name
+          ELSE customers.display_name
+        END,
+        display_name_source = CASE
+          WHEN EXCLUDED.display_name IS NULL OR TRIM(EXCLUDED.display_name) = '' OR EXCLUDED.display_name LIKE '%@%' OR EXCLUDED.display_name = customers.phone_number THEN customers.display_name_source
+          WHEN ${nameReplaceableSql('customers', 'EXCLUDED.display_name_source')} THEN EXCLUDED.display_name_source
+          ELSE customers.display_name_source
         END,
         group_subject = COALESCE(EXCLUDED.group_subject, customers.group_subject),
         phone_number = CASE
@@ -294,7 +388,7 @@ class CustomerModel {
 
     const result = await db.query(
       queryText,
-      [salespersonId, whatsappIds, phoneNumbers, displayNames, contactTypes, groupSubjects, lidJids, profilePictureUrls],
+      [salespersonId, whatsappIds, phoneNumbers, displayNames, contactTypes, groupSubjects, lidJids, profilePictureUrls, displayNameSources],
       client
     );
     return result.rows;
@@ -456,15 +550,42 @@ class CustomerModel {
   }
 
   /**
+   * Ranked name update for an existing row: placeholders are always replaced, saved contact names
+   * replace, and profile names replace only profile names. Never downgrades a saved name.
+   */
+  static async applyDisplayName(salespersonId, customerId, displayName, source, phoneNumber = null, client = null) {
+    const cleanName = sanitizeDisplayName(displayName, phoneNumber);
+    if (!cleanName) return null;
+    const src = normalizeNameSource(source);
+    const { rows } = await db.query(
+      `UPDATE customers AS customers
+         SET display_name = $3::varchar,
+             display_name_source = $4::varchar,
+             last_contact_update = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1::uuid AND salesperson_id = $2::uuid
+         AND customers.contact_type <> 'group'
+         AND ${nameReplaceableSql('customers', '$4::varchar')}
+       RETURNING id, salesperson_id, whatsapp_id, phone_number, display_name, display_name_source,
+                 contact_type, group_subject, lid_jid, profile_picture_url,
+                 last_contact_update, created_at, updated_at;`,
+      [customerId, salespersonId, cleanName.slice(0, 255), src],
+      client
+    );
+    return rows[0] || null;
+  }
+
+  /**
    * Fill a display name ONLY when the row has no real name (empty, phone-number or JID placeholder).
    * Existing real names are never overwritten here.
    */
-  static async fillMissingDisplayName(salespersonId, customerId, displayName, phoneNumber = null, client = null) {
+  static async fillMissingDisplayName(salespersonId, customerId, displayName, phoneNumber = null, client = null, source = 'profile') {
     const cleanName = sanitizeDisplayName(displayName, phoneNumber);
     if (!cleanName) return null;
     const { rows } = await db.query(
       `UPDATE customers
          SET display_name = $3::varchar,
+             display_name_source = $4::varchar,
              last_contact_update = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP
        WHERE id = $1::uuid AND salesperson_id = $2::uuid
@@ -477,7 +598,7 @@ class CustomerModel {
        RETURNING id, salesperson_id, whatsapp_id, phone_number, display_name,
                  contact_type, group_subject, lid_jid, profile_picture_url,
                  last_contact_update, created_at, updated_at;`,
-      [customerId, salespersonId, cleanName],
+      [customerId, salespersonId, cleanName, normalizeNameSource(source)],
       client
     );
     return rows[0] || null;
@@ -507,6 +628,7 @@ class CustomerModel {
   static async fillMissingDisplayNamesBatch(salespersonId, entries = [], client = null) {
     const ids = [];
     const names = [];
+    const sources = [];
     const seen = new Set();
     for (const e of entries) {
       const cleanName = sanitizeDisplayName(e?.displayName, e?.phoneNumber || null);
@@ -514,15 +636,17 @@ class CustomerModel {
       seen.add(e.customerId);
       ids.push(e.customerId);
       names.push(cleanName.slice(0, 255));
+      sources.push(normalizeNameSource(e.displayNameSource));
     }
     if (ids.length === 0) return [];
 
     const { rows } = await db.query(
       `UPDATE customers AS c
          SET display_name = v.display_name,
+             display_name_source = v.display_name_source,
              last_contact_update = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP
-         FROM UNNEST($2::uuid[], $3::varchar[]) AS v(id, display_name)
+         FROM UNNEST($2::uuid[], $3::varchar[], $4::varchar[]) AS v(id, display_name, display_name_source)
        WHERE c.id = v.id
          AND c.salesperson_id = $1::uuid
          AND c.contact_type <> 'group'
@@ -535,7 +659,7 @@ class CustomerModel {
        RETURNING c.id, c.salesperson_id, c.whatsapp_id, c.phone_number, c.display_name,
                  c.contact_type, c.group_subject, c.lid_jid, c.profile_picture_url,
                  c.last_contact_update, c.created_at, c.updated_at;`,
-      [salespersonId, ids, names],
+      [salespersonId, ids, names, sources],
       client
     );
     return rows;
@@ -550,14 +674,19 @@ class CustomerModel {
   static async storeLidMapping(salespersonId, lidJid, phoneJid) {
     if (!salespersonId || !lidJid || !phoneJid) return;
     try {
-      const queryText = `
-        INSERT INTO lid_mappings (salesperson_id, lid_jid, phone_jid, updated_at)
-        VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
-        ON CONFLICT (salesperson_id, lid_jid) DO UPDATE SET
-          phone_jid = EXCLUDED.phone_jid,
-          updated_at = CURRENT_TIMESTAMP;
-      `;
-      await db.query(queryText, [salespersonId, lidJid, phoneJid]);
+      const digits = String(phoneJid).replace(/@.*$/, '').replace(/[^0-9]/g, '');
+      await db.withTransaction(async (client) => {
+        await this.acquireIdentityLocks(client, salespersonId, [`jid:${lidJid}`, digits ? `phone:+${digits}` : null]);
+        const queryText = `
+          INSERT INTO lid_mappings (salesperson_id, lid_jid, phone_jid, updated_at)
+          VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+          ON CONFLICT (salesperson_id, lid_jid) DO UPDATE SET
+            phone_jid = EXCLUDED.phone_jid,
+            updated_at = CURRENT_TIMESTAMP;
+        `;
+        await db.query(queryText, [salespersonId, lidJid, phoneJid], client);
+        await this.attachLateLidMapping(salespersonId, lidJid, phoneJid, client);
+      });
     } catch (err) {
       // Log only the error class, never the JIDs embedded in pg error details
       console.warn('[CustomerModel] storeLidMapping failed:', err.code || 'unknown_error');
@@ -570,7 +699,7 @@ class CustomerModel {
    * @param {string} lidJid
    * @returns {Promise<string|null>}
    */
-  static async findPhoneJidByLid(salespersonId, lidJid) {
+  static async findPhoneJidByLid(salespersonId, lidJid, client = null) {
     if (!salespersonId || !lidJid) return null;
     try {
       const queryText = `
@@ -578,7 +707,7 @@ class CustomerModel {
         WHERE salesperson_id = $1 AND lid_jid = $2
         LIMIT 1;
       `;
-      const result = await db.query(queryText, [salespersonId, lidJid]);
+      const result = await db.query(queryText, [salespersonId, lidJid], client);
       return result.rows[0]?.phone_jid || null;
     } catch {
       return null;
@@ -593,7 +722,7 @@ class CustomerModel {
    */
   static async findBySalespersonAndWhatsAppId(salespersonId, whatsappId) {
     const queryText = `
-      SELECT id, salesperson_id, whatsapp_id, phone_number, display_name,
+      SELECT id, salesperson_id, whatsapp_id, phone_number, display_name, display_name_source,
              contact_type, group_subject, lid_jid, profile_picture_url,
              last_contact_update, created_at, updated_at
       FROM customers

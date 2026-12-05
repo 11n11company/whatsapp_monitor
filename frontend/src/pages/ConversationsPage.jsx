@@ -501,6 +501,31 @@ export default function ConversationsPage() {
         const repId = data.salespersonId || updatedCustomer?.salesperson_id;
 
         if (repId && repId === selectedSalespersonIdRef.current && updatedCustomer) {
+          const mergedId = data.mergedCustomerId;
+          if (mergedId && mergedId !== updatedCustomer.id) {
+            // Verified duplicate consolidated into the canonical customer: drop the obsolete sidebar entry
+            setCustomers((prev) => {
+              const others = prev.filter((c) => c.id !== mergedId);
+              if (others.some((c) => c.id === updatedCustomer.id)) {
+                return others.map((c) => (c.id === updatedCustomer.id ? keepNewestMessageMeta({ ...c, ...updatedCustomer }, c) : c));
+              }
+              return [updatedCustomer, ...others];
+            });
+
+            // Keep the open conversation selected: remap to the canonical customer/conversation.
+            // Messages reload through the activeConversationId effect.
+            if (activeCustomerIdRef.current === mergedId) {
+              activeCustomerIdRef.current = updatedCustomer.id;
+              setActiveCustomerId(updatedCustomer.id);
+              setActiveCustomer(updatedCustomer);
+            }
+            if (data.mergedConversationId && activeConversationIdRef.current === data.mergedConversationId) {
+              activeConversationIdRef.current = data.conversationId;
+              setActiveConversationId(data.conversationId);
+            }
+            return;
+          }
+
           setCustomers((prev) =>
             prev.map((c) => (c.id === updatedCustomer.id ? keepNewestMessageMeta({ ...c, ...updatedCustomer }, c) : c))
           );

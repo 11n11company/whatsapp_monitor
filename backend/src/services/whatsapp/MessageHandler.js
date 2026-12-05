@@ -17,6 +17,7 @@ const { historySyncQueue } = require('./HistorySyncQueue');
 const { mediaDownloadQueue } = require('./MediaDownloadQueue');
 const { getLiveSpool } = require('./LiveMessageSpool');
 const { durableSyncCoordinator } = require('./DurableSyncCoordinator');
+const IdentityConsolidation = require('./IdentityConsolidation');
 
 const HistorySyncType = baileys?.proto?.HistorySync?.HistorySyncType || {};
 
@@ -426,12 +427,30 @@ function cleanParticipantName(rawName, participantJid = '') {
   return CustomerModel.sanitizeDisplayName(trimmed, extractCleanPhone(participantJid), participantJid || '');
 }
 
-async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }) {
+/**
+ * Canonical identity lock keys for a set of JIDs. Phone keys are shared by PN and LID chats that
+ * resolve to the same verified phone, so both paths serialize on one lock.
+ * @param {Iterable<string>} jids
+ * @param {Map<string, string>} [cleanPhoneByJid] verified phone (`+digits`) for LID JIDs
+ */
+function identityLockKeys(jids, cleanPhoneByJid = new Map()) {
+  const keys = new Set();
+  for (const jid of jids) {
+    if (!jid) continue;
+    keys.add(`jid:${jid}`);
+    if (jid.endsWith('@g.us')) continue; // groups are keyed by JID only
+    const phone = cleanPhoneByJid.get(jid) || extractCleanPhone(jid);
+    if (phone) keys.add(`phone:${phone}`);
+  }
+  return [...keys];
+}
+
+async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }, client = null) {
   const matches = await CustomerModel.findIdentityMatches(salespersonId, {
     whatsappId: jid,
     lidJid,
     phoneNumber: cleanPhone,
-  });
+  }, client);
 
   const exact = matches.find((r) => r.whatsapp_id === jid);
   if (exact) {
@@ -462,13 +481,90 @@ async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }
   const adopted = await CustomerModel.adoptWhatsAppId(salespersonId, candidates[0].id, jid, {
     phoneNumber: cleanPhone,
     lidJid,
-  });
+  }, client);
   if (adopted) {
     identityDiagnostic('identity_adopted', { customerIdKnown: true });
     return { row: adopted, adopted: true, candidates: [] };
   }
   identityDiagnostic('identity_adopt_skipped', { reason: 'owned_or_conflicting' });
   return null;
+}
+
+/**
+ * Pick one canonical row among several verified candidates for the same person: prefer the phone-JID
+ * keyed row, then the oldest. Never used to invent a match from names or digits.
+ */
+function pickCanonicalCandidate(candidates) {
+  return [...candidates].sort((a, b) => {
+    const aLid = a.whatsapp_id?.endsWith('@lid') ? 1 : 0;
+    const bLid = b.whatsapp_id?.endsWith('@lid') ? 1 : 0;
+    if (aLid !== bLid) return aLid - bLid;
+    return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+  })[0];
+}
+
+/**
+ * Synchronous canonical pick among rows already read under the chunk's identity locks.
+ */
+function pickCanonicalExisting(rows, jid, cleanPhone) {
+  const pool = rows.filter(
+    (r) => r.contact_type !== 'group' && (r.whatsapp_id === jid || (r.lid_jid && r.lid_jid === jid) || (cleanPhone && r.phone_number === cleanPhone))
+  );
+  return pool.length ? pickCanonicalCandidate(pool) : null;
+}
+
+/**
+ * Live/history direct-chat identity gate. Returns an existing canonical row when a verified identifier
+ * (PN JID, LID, or phone) identifies a different stored key (e.g. a LID chat whose phone row already
+ * exists). Returns null when the caller should upsert on remoteJid as before (no match, or the exact
+ * row / freshly adopted row already keyed by this JID).
+ */
+async function resolveDirectCustomerForMessage(salespersonId, { remoteJid, lidJid, cleanPhone }, client = null) {
+  // A PN chat also matches a LID-keyed row through the verified LID->PN mapping (late mapping safe).
+  let lid = lidJid || null;
+  if (!lid && remoteJid.endsWith('@s.whatsapp.net')) {
+    lid = await CustomerModel.findLidJidByPhoneJid(salespersonId, remoteJid, client);
+  }
+  const identity = await resolveContactIdentity(salespersonId, { jid: remoteJid, lidJid: lid, cleanPhone }, client);
+  if (!identity) return null;
+  // Canonical row = phone-JID keyed, oldest, across every verified match (including an exact LID row,
+  // which would otherwise keep a duplicate alive beside the phone row).
+  const pool = [identity.row, ...(identity.candidates || [])].filter(Boolean);
+  if (pool.length === 0) return null;
+  const row = pickCanonicalCandidate(pool);
+  if (row.whatsapp_id === remoteJid) return null; // same key: upsert updates it in place
+  return row;
+}
+
+/**
+ * Emit SSE for customers merged by verified-identity consolidation. Call only after commit.
+ */
+function emitIdentityMerges(salespersonId, merges = []) {
+  for (const m of merges) {
+    messageEvents.emit('customer:updated', {
+      type: 'customer_updated',
+      salespersonId,
+      customerId: m.canonicalId,
+      mergedCustomerId: m.duplicateId,
+      conversationId: m.conversationId,
+      mergedConversationId: m.mergedConversationId,
+      data: m.canonical,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
+/**
+ * Late verified LID->PN mapping: attach the phone and reconcile verified duplicates. Never throws.
+ */
+async function reconcileVerifiedMapping(salespersonId, lid, pn) {
+  try {
+    await CustomerModel.storeLidMapping(salespersonId, lid, pn);
+    const merges = await IdentityConsolidation.reconcileLidMapping(salespersonId, lid, pn);
+    emitIdentityMerges(salespersonId, merges);
+  } catch (err) {
+    identityDiagnostic('identity_reconcile_failed', { code: err.code || 'unknown' });
+  }
 }
 
 /**
@@ -1120,6 +1216,7 @@ class MessageHandler {
 
     // --- Customer / Group Identity Resolution ---
     let displayName = null;
+    let displayNameSource = 'profile';
     let groupSubject = null;
     let contactType = isGroup ? 'group' : 'individual';
     let lidJid = isLid ? remoteJid : null;
@@ -1131,7 +1228,7 @@ class MessageHandler {
     if (normalized.participantLidMapping) {
       const { lid, pn } = normalized.participantLidMapping;
       boundedMapSet(cachedSession.lidToPn, lid, pn);
-      await CustomerModel.storeLidMapping(salespersonId, lid, pn).catch(() => {});
+      await reconcileVerifiedMapping(salespersonId, lid, pn);
     }
 
     // LID to phone resolution (check in-memory cache first before DB lookup)
@@ -1163,35 +1260,72 @@ class MessageHandler {
     } else {
       // Individual Handling: prefer message pushName, fallback to cached contact hint (never overwriting real DB names with JID/phone)
       const hint = cachedSession.contactsByJid.get(remoteJid) || context._resolvedContacts?.get(remoteJid);
-      const candidateName = !isFromMe && (normalized.pushName || rawMsg?.pushName)
-        ? (normalized.pushName || rawMsg?.pushName)
-        : (hint?.displayName || null);
-
-      if (candidateName) {
-        displayName = CustomerModel.sanitizeDisplayName(candidateName, resolvedPhone, remoteJid);
-      }
+      // Saved contact name first; the WhatsApp profile name (pushName) only as fallback
+      const savedName = CustomerModel.sanitizeDisplayName(hint?.displayName, resolvedPhone, remoteJid);
+      const profileName = !isFromMe ? CustomerModel.sanitizeDisplayName(normalized.pushName || rawMsg?.pushName, resolvedPhone, remoteJid) : null;
+      displayName = savedName || profileName || null;
+      displayNameSource = savedName ? 'contact' : 'profile';
     }
 
-    // 1. Identify or create customer record
-    context._dbOpCounter?.inc();
-    const customer = await CustomerModel.upsert({
-      salespersonId,
-      whatsappId: remoteJid,
-      phoneNumber: resolvedPhone,
-      displayName,
-      contactType,
-      groupSubject,
-      lidJid,
-    });
+    // 1. Identify or create customer record. Direct chats: lock the canonical identity, re-check identity
+    // inside the transaction, then create or link the customer and its conversation atomically.
+    let customer = null;
+    let conversation = null;
+    if (!isGroup) {
+      context._dbOpCounter?.inc();
+      const linked = await db.withTransaction(async (client) => {
+        let phone = resolvedPhone;
+        if (!phone && isLid) {
+          phone = extractCleanPhone(await CustomerModel.findPhoneJidByLid(salespersonId, remoteJid, client));
+        }
+        const phoneByJid = new Map(phone && isLid ? [[remoteJid, phone]] : []);
+        await CustomerModel.acquireIdentityLocks(client, salespersonId, identityLockKeys([remoteJid], phoneByJid));
+        let row = await resolveDirectCustomerForMessage(salespersonId, { remoteJid, lidJid, cleanPhone: phone }, client);
+        if (row) {
+          row = (await CustomerModel.applyDisplayName(salespersonId, row.id, displayName, displayNameSource, phone, client)) || row;
+        } else {
+          row = await CustomerModel.upsert({
+            salespersonId,
+            whatsappId: remoteJid,
+            phoneNumber: phone,
+            displayName,
+            displayNameSource,
+            contactType,
+            groupSubject,
+            lidJid,
+          }, client);
+        }
+        if (!row) return null;
+        const conv = await ConversationModel.findOrCreate(salespersonId, row.id, client);
+        return { customer: row, conversation: conv };
+      });
+      if (linked.result) {
+        customer = linked.result.customer;
+        conversation = linked.result.conversation;
+      }
+    } else {
+      context._dbOpCounter?.inc();
+      customer = await CustomerModel.upsert({
+        salespersonId,
+        whatsappId: remoteJid,
+        phoneNumber: resolvedPhone,
+        displayName,
+        contactType,
+        groupSubject,
+        lidJid,
+      });
+    }
 
     if (!customer) {
       console.error(`[MessageHandler] Failed to resolve customer record for ${remoteJid}`);
       return null;
     }
 
-    // 2. Find or create conversation for (salesperson, customer)
-    context._dbOpCounter?.inc();
-    const conversation = await ConversationModel.findOrCreate(salespersonId, customer.id);
+    // 2. Find or create conversation for (salesperson, customer); direct chats already linked in the identity transaction
+    if (!conversation) {
+      context._dbOpCounter?.inc();
+      conversation = await ConversationModel.findOrCreate(salespersonId, customer.id);
+    }
     if (!conversation) {
       console.error(`[MessageHandler] Failed to find or create conversation for customer ${customer.id}`);
       return null;
@@ -2107,7 +2241,7 @@ class MessageHandler {
         continue;
       }
       if (!updates.has(row.id)) {
-        updates.set(row.id, { customerId: row.id, displayName: c.displayName, phoneNumber: c.cleanPhone || row.phone_number });
+        updates.set(row.id, { customerId: row.id, displayName: c.displayName, displayNameSource: 'contact', phoneNumber: c.cleanPhone || row.phone_number });
       }
       boundedSetAdd(sessionState.nameReconciledKeys, c.key);
     }
@@ -2971,6 +3105,7 @@ class MessageHandler {
       totalDbRoundTrips: 2,
     };
 
+    const identityMerges = [];
     const { result: txData, meta: txMeta } = await db.withTransaction(async (rawTxClient) => {
       const txClient = {
         query: (sqlText, sqlParams) => {
@@ -3056,6 +3191,21 @@ class MessageHandler {
       let identityMappingsProcessed = 0;
       if (batchLidMappings.length > 0) {
         identityMappingsProcessed = await CustomerModel.storeLidMappingsBatch(salespersonId, batchLidMappings, txClient);
+        // Late verified mappings in this chunk reconcile duplicates under the same identity locks
+        const batchLids = [...new Set(batchLidMappings.map((m) => m.lid))];
+        identityMerges.push(...(await IdentityConsolidation.reconcileInTx(txClient, salespersonId, batchLids)));
+      }
+
+      // 1b. Serialize with live messages and other chunks on every canonical identity in this chunk,
+      // then re-read identities under those locks (no create-then-check races).
+      {
+        const phoneByJid = new Map();
+        for (const jid of batchWaIds) {
+          if (!jid.endsWith('@lid')) continue;
+          const cp = extractCleanPhone(localLidToPn.get(jid) || sessionState.lidToPn.get(jid) || dbLidMap.get(jid));
+          if (cp) phoneByJid.set(jid, cp);
+        }
+        await CustomerModel.acquireIdentityLocks(txClient, salespersonId, identityLockKeys(Array.from(batchWaIds), phoneByJid));
       }
 
       // 2. Lookup existing customers cleanly by whatsapp_id, lid_jid, or phone_number
@@ -3072,6 +3222,15 @@ class MessageHandler {
       // 3. Prepare deduplicated customer upsert payloads preserving real names & group subjects
       const customerUpsertList = [];
       const seenCustWa = new Set();
+      // LID chats whose verified phone already has a canonical row are aliased to it, never inserted again
+      const aliasRows = new Map(); // lid jid -> canonical existing row
+      const aliasBatchKeys = new Map(); // lid jid -> phone jid inserted in this same chunk
+      const batchPnByPhone = new Map();
+      for (const { normalized } of newItems) {
+        if (!normalized.isGroup && !normalized.isLid && normalized.customerPhone) {
+          batchPnByPhone.set(normalized.customerPhone, normalized.remoteJid);
+        }
+      }
       for (const { normalized, rawMsg } of newItems) {
         const rJid = normalized.remoteJid;
         if (seenCustWa.has(rJid)) continue;
@@ -3084,6 +3243,19 @@ class MessageHandler {
           if (mappedPn) resolvedPhone = extractCleanPhone(mappedPn);
         }
 
+        if (!normalized.isGroup && rJid.endsWith('@lid') && resolvedPhone) {
+          const canonical = pickCanonicalExisting(existingIdentities.rows, rJid, resolvedPhone);
+          if (canonical && canonical.whatsapp_id !== rJid) {
+            aliasRows.set(rJid, canonical);
+            continue;
+          }
+          const pnInBatch = batchPnByPhone.get(resolvedPhone);
+          if (pnInBatch && pnInBatch !== rJid) {
+            aliasBatchKeys.set(rJid, pnInBatch);
+            continue;
+          }
+        }
+
         const cHint =
           contactsByJid.get(rJid) ||
           contactsByLid.get(rJid) ||
@@ -3093,20 +3265,29 @@ class MessageHandler {
 
         let groupSubject = null;
         let displayName = null;
+        let displayNameSource = 'profile';
         if (normalized.isGroup) {
           groupSubject = chHint?.groupSubject || groupSubjectCache.get(rJid) || existingCust?.group_subject || null;
           displayName = groupSubject || cHint?.displayName || existingCust?.display_name || null;
+          displayNameSource = 'profile';
         } else {
           const msgPush = !normalized.isFromMe ? (normalized.pushName || rawMsg?.pushName) : null;
           const phonePeer = resolvedPhone ? existingIdentities.byPhone.get(resolvedPhone) : null;
-          const candidateName = msgPush || cHint?.displayName || chHint?.displayName || phonePeer?.display_name || null;
-          displayName = CustomerModel.sanitizeDisplayName(candidateName, resolvedPhone, rJid);
+          // Saved contact name first, then profile name, then an existing real name
+          const savedName = CustomerModel.sanitizeDisplayName(cHint?.displayName, resolvedPhone, rJid);
+          const chatName = CustomerModel.sanitizeDisplayName(chHint?.displayName, resolvedPhone, rJid);
+          const profileName = CustomerModel.sanitizeDisplayName(msgPush, resolvedPhone, rJid);
+          if (savedName) { displayName = savedName; displayNameSource = 'contact'; }
+          else if (chatName || profileName) { displayName = chatName || profileName; displayNameSource = 'profile'; }
+          else if (phonePeer?.display_name) { displayName = phonePeer.display_name; displayNameSource = phonePeer.display_name_source || 'contact'; }
+          else { displayName = null; displayNameSource = 'profile'; }
         }
 
         customerUpsertList.push({
           whatsappId: rJid,
           phoneNumber: resolvedPhone,
           displayName,
+          displayNameSource,
           contactType: normalized.isGroup ? 'group' : 'individual',
           groupSubject,
           lidJid: normalized.isLid ? rJid : (cHint?.lidJid || existingCust?.lid_jid || null),
@@ -3121,6 +3302,16 @@ class MessageHandler {
         customerByWaId.set(c.whatsapp_id, c);
         customerIds.push(c.id);
         touchedCustomerIds.add(c.id);
+      }
+      // Aliased LID chats reuse the canonical row (existing or inserted in this chunk)
+      for (const [lidJid, canonical] of aliasRows) {
+        customerByWaId.set(lidJid, canonical);
+        customerIds.push(canonical.id);
+        touchedCustomerIds.add(canonical.id);
+      }
+      for (const [lidJid, pnJid] of aliasBatchKeys) {
+        const canonical = customerByWaId.get(pnJid);
+        if (canonical) customerByWaId.set(lidJid, canonical);
       }
 
       // 4. Bulk findOrCreate conversations for unique customers in batch
@@ -3267,6 +3458,7 @@ class MessageHandler {
 
       return txOutcome;
     });
+    emitIdentityMerges(salespersonId, identityMerges); // SSE only after the batch committed
 
     perfLogger.logPerf('wa.history.batch_committed', {
       salespersonId,
@@ -3426,7 +3618,7 @@ class MessageHandler {
 
       if (contact.lid && (contact.phoneNumber || (!isLid && jid))) {
         const pnJid = contact.phoneNumber || jid;
-        await CustomerModel.storeLidMapping(salespersonId, contact.lid, pnJid);
+        await reconcileVerifiedMapping(salespersonId, contact.lid, pnJid);
       }
 
       // Priority: contact.name > contact.verifiedName > contact.notify
@@ -3459,6 +3651,7 @@ class MessageHandler {
             whatsappId: jid,
             phoneNumber: cleanPhone,
             displayName,
+            displayNameSource: 'contact',
             contactType: isGroup ? 'group' : 'individual',
             lidJid,
           });
@@ -3550,7 +3743,7 @@ class MessageHandler {
       `[Identity Resolution] Received lid-mapping.update: LID ${mapping.lid} -> Phone ${mapping.pn}`
     );
 
-    await CustomerModel.storeLidMapping(salespersonId, mapping.lid, mapping.pn);
+    await reconcileVerifiedMapping(salespersonId, mapping.lid, mapping.pn);
 
     // If an existing customer has this LID as their whatsapp_id, link their phone number
     const cleanPhone = extractCleanPhone(mapping.pn);
@@ -3563,6 +3756,7 @@ class MessageHandler {
             whatsappId: mapping.lid,
             phoneNumber: cleanPhone,
             displayName: lidCustomer.display_name,
+            displayNameSource: lidCustomer.display_name_source || 'contact',
             contactType: 'individual',
             lidJid: mapping.lid,
           });
@@ -3602,5 +3796,8 @@ class MessageHandler {
 }
 
 MessageHandler.liveRetryBaseMs = 2000;
+MessageHandler._resolveDirectCustomerForMessage = resolveDirectCustomerForMessage;
+MessageHandler._reconcileVerifiedMapping = reconcileVerifiedMapping;
+MessageHandler._messageEvents = messageEvents;
 
 module.exports = MessageHandler;
