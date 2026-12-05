@@ -252,6 +252,16 @@ class LiveMessageSpool {
     return out;
   }
 
+  /** Diagnostics: count pending spool files for one salesperson (names only; nothing is decrypted). */
+  countPending(salespersonId) {
+    try {
+      if (!this.dir || !UUID_RE.test(String(salespersonId))) return 0;
+      return fs.readdirSync(this._accountDir(salespersonId)).filter((f) => f.endsWith(SPOOL_EXT)).length;
+    } catch {
+      return 0;
+    }
+  }
+
   /** Remove a record only after a successful database commit (or explicit rejection). */
   remove(salespersonId, id) {
     try {

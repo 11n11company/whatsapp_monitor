@@ -12,6 +12,7 @@ const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaService = require('../media/mediaService');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const perfLogger = require('../../utils/perfLogger');
+const liveDiag = require('../../utils/liveDiagnostics');
 const { historySyncQueue } = require('./HistorySyncQueue');
 const { mediaDownloadQueue } = require('./MediaDownloadQueue');
 const { getLiveSpool } = require('./LiveMessageSpool');
@@ -516,6 +517,7 @@ class MessageHandler {
     const isLive = upsertPayload.type === 'notify';
     const results = [];
     const upsertStartAt = Date.now();
+    const cid = context.correlationId || null;
     const endLivePriority = historySyncQueue.liveCoordinator.beginLiveOperation();
 
     console.log(
@@ -529,11 +531,13 @@ class MessageHandler {
         // 1. Ignore broadcast status updates
         const remoteJid = msg.key.remoteJid || '';
         if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
+          if (isLive) liveDiag.diag('msg_skipped', { cid, sp: salespersonId, reason: 'broadcast' });
           continue;
         }
 
         // 2. Ignore protocol events (key exchange, revoke markers, history sync notifications)
         if (msg.message?.protocolMessage || msg.messageStubType) {
+          if (isLive) liveDiag.diag('msg_skipped', { cid, sp: salespersonId, reason: 'protocol_or_stub' });
           continue;
         }
 
@@ -548,14 +552,27 @@ class MessageHandler {
         }
 
         const normalized = this.normalizeMessage(context, msg);
+        if (!normalized && isLive) {
+          liveDiag.diag('msg_skipped', { cid, sp: salespersonId, reason: 'normalize_rejected' });
+        }
         if (normalized) {
           const dedupKey = `${salespersonId}:${normalized.messageId}`;
           let stagedId = null;
           let stageReason = null;
-          if (recentlyProcessedKeys.has(dedupKey) && !isLive) {
+          const seenBefore = recentlyProcessedKeys.has(dedupKey);
+          if (seenBefore && !isLive) {
             continue;
           }
           trackProcessedKey(dedupKey);
+          if (isLive) {
+            liveDiag.diag('msg_accepted', {
+              cid,
+              sp: salespersonId,
+              direction: normalized.direction,
+              messageType: normalized.messageType,
+              dedup: seenBefore ? 'seen_reprocessed' : 'new',
+            });
+          }
 
           console.log(
             `[Message Pipeline][${normalized.messageId}] Direction: ${normalized.direction.toUpperCase()} | Rep: ${salespersonName} | Chat: ${normalized.remoteJid} | isGroup: ${normalized.isGroup} | Type: ${normalized.messageType}`
@@ -571,9 +588,14 @@ class MessageHandler {
               const stage = this._stageLiveMessage(context, normalized, msg);
               stagedId = stage.id;
               stageReason = stage.reason;
+              liveDiag.diag('spool_staged', { cid, sp: salespersonId, ok: Boolean(stagedId), reason: stageReason || undefined });
             }
             const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
+            if (isLive) {
+              liveDiag.diag('db_persisted', { cid, sp: salespersonId, ok: Boolean(persisted), durMs: Date.now() - msgPersistStartAt });
+            }
             if (persisted) {
+              if (isLive) liveDiag.mark(salespersonId, 'lastPersistAt');
               if (stagedId) this._removeStagedLiveMessage(salespersonId, stagedId);
               results.push(persisted);
 
@@ -605,10 +627,14 @@ class MessageHandler {
                   `[SSE Broadcast] Emitting 'new_message' for rep: ${salespersonId} | Conv: ${persisted.conversation?.id} | MsgId: ${persisted.message.id}`
                 );
                 messageEvents.emit('message:persisted', ssePayload);
+                if (isLive) {
+                  liveDiag.diag('sse_published', { cid, sp: salespersonId, recipients: messageEvents.listenerCount('message:persisted') });
+                }
 
                 // Schedule media download AFTER commit & SSE emit with priority over historical media
                 if (persisted.pendingMediaDownload && socket) {
                   this._ensureQueuesConfigured();
+                  if (isLive) liveDiag.diag('media_enqueued', { cid, sp: salespersonId, priority: 'live' });
                   mediaDownloadQueue.enqueue({
                     priority: isLive ? 'live' : 'history',
                     salespersonId,
@@ -638,6 +664,7 @@ class MessageHandler {
               }
             }
           } catch (dbErr) {
+            if (isLive) liveDiag.diag('db_persist_failed', { cid, sp: salespersonId, code: dbErr?.code || 'unknown' });
             console.error(`[MessageHandler] Database error persisting msg ${normalized.messageId}:`, dbErr.message);
             // Not persisted: release the dedup key so durable history recovery can still import it,
             // and keep retrying live messages with bounded backoff instead of dropping them.
@@ -657,6 +684,9 @@ class MessageHandler {
       }
     } finally {
       endLivePriority();
+      if (isLive) {
+        liveDiag.diag('upsert_done', { cid, sp: salespersonId, count: upsertPayload.messages.length, accepted: results.length, durMs: Date.now() - upsertStartAt });
+      }
     }
 
     return results;

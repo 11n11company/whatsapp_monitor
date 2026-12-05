@@ -13,6 +13,7 @@ const WhatsAppAuthModel = require('../../models/whatsappAuthModel');
 const SalespersonModel = require('../../models/salespersonModel');
 const db = require('../../config/db');
 const perfLogger = require('../../utils/perfLogger');
+const liveDiag = require('../../utils/liveDiagnostics');
 const config = require('../../config/env');
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
@@ -52,6 +53,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     // In-memory active socket sessions: Map<salespersonId, SessionContext>
     this.activeSessions = new Map();
+    // Diagnostics only (PERF_DIAGNOSTICS=true): periodic session snapshot, no-op otherwise
+    this._diagTimer = liveDiag.startSnapshotTimer(() => this._collectLiveDiagnostics());
     // Single-flight connection initialization lock per salesperson: Map<salespersonId, Promise>
     this.pendingConnections = new Map();
     // Per-salesperson sequential DB metadata persistence state: Map<salespersonId, Object>
@@ -553,6 +556,29 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   /**
    * Check whether a socket & generation still own the salesperson's active session
    */
+  /** Diagnostics: one session_snapshot per active salesperson. Reads memory and spool file names only. */
+  _collectLiveDiagnostics() {
+    if (!liveDiag.isEnabled()) return;
+    const { mediaDownloadQueue } = require('./MediaDownloadQueue');
+    const { getLiveSpool } = require('./LiveMessageSpool');
+    const queueDepth = mediaDownloadQueue.getMetrics().pendingJobs;
+    for (const [sp, ctx] of this.activeSessions) {
+      const marks = liveDiag.getMarks(sp);
+      liveDiag.diag('session_snapshot', {
+        sp,
+        gen: ctx.socketGeneration,
+        accountEpoch: ctx.accountEpoch,
+        status: typeof ctx.status === 'string' ? ctx.status.toLowerCase().replace(/\s+/g, '_') : undefined,
+        wsState: ctx.socket?.ws?.readyState,
+        reconnectAttempt: ctx.reconnectAttempts,
+        lastLiveAgeMs: liveDiag.ageMs(marks.lastLiveEventAt),
+        lastPersistAgeMs: liveDiag.ageMs(marks.lastPersistAt),
+        spoolPending: getLiveSpool().countPending(sp),
+        mediaQueueDepth: queueDepth,
+      });
+    }
+  }
+
   isCurrentSocket(sessionContext, socket, generation) {
     if (!sessionContext || sessionContext.cancelled) return false;
     if (this.activeSessions.get(sessionContext.salespersonId) !== sessionContext) return false;
@@ -1139,6 +1165,12 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Connection lifecycle updates (guarded by socket instance & generation)
       socket.ev.on('connection.update', async (update) => {
+        liveDiag.diag('connection_update', {
+          sp: salespersonId,
+          gen: generation,
+          connection: update?.connection || 'none',
+          reconnectAttempt: sessionContext.reconnectAttempts,
+        });
         await this.handleConnectionUpdate(sessionContext, update, { socket, generation });
       });
 
@@ -1203,7 +1235,20 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Real-time Messages upsert (Live incoming & outgoing messages)
       socket.ev.on('messages.upsert', async (upsert) => {
-        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
+        const cid = liveDiag.newCorrelationId();
+        const upsertFields = {
+          cid,
+          sp: salespersonId,
+          gen: generation,
+          upsertType: upsert?.type || 'unknown',
+          count: Array.isArray(upsert?.messages) ? upsert.messages.length : 0,
+        };
+        liveDiag.diag('upsert_received', upsertFields);
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) {
+          liveDiag.diag('upsert_rejected', { ...upsertFields, reason: 'stale_session_or_socket' });
+          return;
+        }
+        if (upsert?.type === 'notify') liveDiag.mark(salespersonId, 'lastLiveEventAt');
         try {
           if (upsert?.type === 'notify' && sessionContext.perfTimings?.connectedAt && !sessionContext.perfTimings.firstLiveMsgLogged) {
             sessionContext.perfTimings.firstLiveMsgLogged = true;
@@ -1212,8 +1257,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
               openToFirstLiveMs: Date.now() - sessionContext.perfTimings.connectedAt,
             });
           }
-          await MessageHandler.handleMessagesUpsert(handlerContext, upsert);
+          await MessageHandler.handleMessagesUpsert({ ...handlerContext, correlationId: cid }, upsert);
         } catch (err) {
+          liveDiag.diag('upsert_failed', { ...upsertFields, code: err?.code || 'unknown' });
           console.error(`[Baileys][${salespersonName}] Error in messages.upsert:`, err.message);
         }
       });
@@ -1754,6 +1800,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
         if (sessionContext.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           sessionContext.reconnectAttempts += 1;
+          liveDiag.diag('reconnect_scheduled', { sp: sessionContext.salespersonId, reconnectAttempt: sessionContext.reconnectAttempts });
           const delay = Math.min(2000 * sessionContext.reconnectAttempts, 15000);
 
           if (!hasValidQR) {
