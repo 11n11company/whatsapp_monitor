@@ -1133,6 +1133,7 @@ export default function ConversationsPage() {
                       message={msg}
                       repName={selectedSalesperson?.name}
                       customerName={getCustomerDisplayName(activeCustomer)}
+                      isGroup={activeCustomer?.contact_type === 'group' || activeCustomer?.whatsapp_id?.endsWith('@g.us')}
                       onOpenMedia={(mediaInfo) =>
                         setActiveMediaModal({
                           isOpen: true,

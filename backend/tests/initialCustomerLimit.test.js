@@ -150,7 +150,7 @@ async function run() {
     await MessageHandler.processBackgroundHistorySync(repC, chunkC2, { nowMs: Date.now() });
     const idsC = await importedWaIds(repC.salespersonId);
     const individualsC = idsC.filter((x) => x.endsWith('@s.whatsapp.net'));
-    assert('C1 across chunks: never more than 3 individual customers (2 selected, 25-27 excluded)', individualsC.length === 2 && !idsC.includes(jid(25)) && !idsC.includes(jid(27)));
+    assert('C1 across chunks: exactly 3 individual customers (21, 22, then 25 fills the third slot; 26-27 excluded)', individualsC.length === 3 && idsC.includes(jid(25)) && !idsC.includes(jid(26)) && !idsC.includes(jid(27)));
     const selC = (await db.query('SELECT initial_customer_selection FROM whatsapp_sessions WHERE salesperson_id=$1', [repC.salespersonId])).rows[0].initial_customer_selection;
     assert('C2 selection stays pending during the initial run (not frozen early)', selC?.status === 'pending');
 

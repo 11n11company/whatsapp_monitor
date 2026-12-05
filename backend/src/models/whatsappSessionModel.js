@@ -54,6 +54,21 @@ class WhatsAppSessionModel {
     return existing.rows[0]?.initial_customer_selection || null;
   }
 
+  /**
+   * Compare-and-set replace: writes `next` only if the stored value still equals `expected`.
+   * @returns {Promise<Object|null>} the stored value on success, null if another writer changed it first
+   */
+  static async replaceInitialCustomerSelection(salespersonId, expected, next) {
+    const result = await db.query(
+      `UPDATE whatsapp_sessions
+         SET initial_customer_selection = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+       WHERE salesperson_id = $1 AND initial_customer_selection = $2::jsonb
+       RETURNING initial_customer_selection`,
+      [salespersonId, JSON.stringify(expected), JSON.stringify(next)]
+    );
+    return result.rows[0]?.initial_customer_selection || null;
+  }
+
   static async setInitialCustomerSelection(salespersonId, selection) {
     await db.query(
       `UPDATE whatsapp_sessions

@@ -87,6 +87,20 @@ function getInitialCustomerLimit() {
   return Math.min(parsed, 100);
 }
 
+/**
+ * Individual chat JIDs in a chunk, most recent message first (groups and broadcasts excluded).
+ */
+function rankIndividualsByRecency(entries) {
+  const latest = new Map();
+  for (const e of entries) {
+    const jid = e.rawMsg?.key?.remoteJid;
+    if (typeof jid !== 'string' || !(jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid'))) continue;
+    const ts = Number(e.ts || 0);
+    if (!latest.has(jid) || latest.get(jid) < ts) latest.set(jid, ts);
+  }
+  return [...latest.entries()].sort((a, b) => b[1] - a[1]).map(([jid]) => jid);
+}
+
 function classifySqlOperation(sqlText = '') {
   const s = String(sqlText).toLowerCase().replace(/\s+/g, ' ').trim();
   if (s === 'begin' || s === 'commit' || s === 'rollback') return 'transactionControlQueries';
@@ -379,7 +393,27 @@ function identityDiagnostic(event, fields = {}) {
 function knownParticipantName(participantJid, { row = null, hint = null } = {}) {
   if (!participantJid) return null;
   const raw = row?.display_name || hint?.displayName || null;
-  return CustomerModel.sanitizeDisplayName(raw, extractCleanPhone(participantJid), participantJid);
+  return cleanParticipantName(raw, participantJid);
+}
+
+/**
+ * Participant identity for storage: a LID is replaced by its verified phone JID when known;
+ * otherwise the LID itself is kept (never a phone number derived from LID digits).
+ */
+function resolveParticipantPhoneJid(participantJid, localLidToPn, sessionState, dbLidMap = null) {
+  if (!participantJid || !participantJid.endsWith('@lid')) return participantJid || null;
+  return localLidToPn.get(participantJid) || sessionState.lidToPn.get(participantJid) || dbLidMap?.get(participantJid) || participantJid;
+}
+
+/**
+ * A participant display name is usable only if it is a real name: never digits (a phone or LID
+ * rendered as a name), never a JID, never an empty string. Returns null otherwise.
+ */
+function cleanParticipantName(rawName, participantJid = '') {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = rawName.trim();
+  if (!trimmed || /^\+?[\d\s()().-]{6,}$/.test(trimmed)) return null;
+  return CustomerModel.sanitizeDisplayName(trimmed, extractCleanPhone(participantJid), participantJid || '');
 }
 
 async function resolveContactIdentity(salespersonId, { jid, lidJid, cleanPhone }) {
@@ -616,10 +650,16 @@ class MessageHandler {
     let participantJid = null;
     let participantName = null;
 
+    let participantLidMapping = null;
     if (isGroup) {
       participantJid = msg.key.participant || null;
+      // Baileys supplies the verified phone JID for a LID sender as key.participantAlt: use it as identity
+      if (participantJid?.endsWith('@lid') && msg.key.participantAlt?.endsWith('@s.whatsapp.net')) {
+        participantLidMapping = { lid: participantJid, pn: msg.key.participantAlt };
+        participantJid = msg.key.participantAlt;
+      }
       if (!isFromMe) {
-        participantName = msg.pushName ? msg.pushName.trim() : null;
+        participantName = cleanParticipantName(msg.pushName);
       } else {
         participantName = context.salespersonName;
       }
@@ -692,6 +732,7 @@ class MessageHandler {
       isLid,
       participantJid,
       participantName,
+      participantLidMapping,
       isFromMe,
       direction: isFromMe ? 'outgoing' : 'incoming',
       senderRole: isFromMe ? 'salesperson' : 'customer',
@@ -768,6 +809,13 @@ class MessageHandler {
     let resolvedPhone = customerPhone;
 
     const cachedSession = getSessionState(salespersonId);
+
+    // Verified participant LID->phone from Baileys participantAlt (identity mapping only, no customer rows)
+    if (normalized.participantLidMapping) {
+      const { lid, pn } = normalized.participantLidMapping;
+      boundedMapSet(cachedSession.lidToPn, lid, pn);
+      await CustomerModel.storeLidMapping(salespersonId, lid, pn).catch(() => {});
+    }
 
     // LID to phone resolution (check in-memory cache first before DB lookup)
     if (isLid && !resolvedPhone) {
@@ -1282,6 +1330,7 @@ class MessageHandler {
             remoteJid: m.key.remoteJid,
             fromMe: m.key.fromMe,
             participant: m.key.participant,
+            participantAlt: m.key.participantAlt,
           },
           messageTimestamp: parsedTs,
           pushName: m.pushName,
@@ -1578,40 +1627,41 @@ class MessageHandler {
     let selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
     if (selection && selection.status !== 'pending') return entries;
 
-    const isIndividual = (jid) => typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid'));
-
     if (!selection) {
-      let candidate;
-      if (await CustomerModel.hasIndividualCustomers(salespersonId)) {
-        candidate = { status: 'skipped_existing_customers', decidedAt: new Date().toISOString() };
-      } else {
-        // Rank individual chats in this chunk by most recent message timestamp (first eligible chunk)
-        const latest = new Map();
-        for (const e of entries) {
-          const jid = e.rawMsg?.key?.remoteJid;
-          if (!isIndividual(jid)) continue;
-          const ts = Number(e.ts || 0);
-          if (!latest.has(jid) || latest.get(jid) < ts) latest.set(jid, ts);
-        }
-        if (latest.size === 0) {
-          // No individual chat in this chunk yet: decide on a later chunk; groups are never imported during the limit
-          return [];
-        }
-        const selectedJids = [...latest.entries()]
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, limit)
-          .map(([jid]) => jid);
-        candidate = { status: 'pending', limit, selectedJids, decidedAt: new Date().toISOString() };
-        identityDiagnostic('initial_customer_selection', { status: 'pending', limit, candidates: latest.size, selected: selectedJids.length });
-      }
-      // Compare-and-set: concurrent chunks cannot each persist a different selection; the first writer wins
+      // Compare-and-set claim: concurrent chunks cannot persist different selections; the first writer wins
+      const existing = await CustomerModel.hasIndividualCustomers(salespersonId);
+      const candidate = existing
+        ? { status: 'skipped_existing_customers', decidedAt: new Date().toISOString() }
+        : { status: 'pending', limit, selectedJids: [], decidedAt: new Date().toISOString() };
       selection = await WhatsAppSessionModel.claimInitialCustomerSelection(salespersonId, candidate);
       if (!selection) {
         identityDiagnostic('initial_customer_selection', { status: 'no_session_row' });
         return [];
       }
-      if (selection.status !== 'pending') return entries;
     }
+    if (selection.status !== 'pending') return entries;
+
+    // Grow the selection with distinct individuals from THIS chunk until the limit is reached.
+    // Streaming only: no history is buffered. Each step is a compare-and-set on the stored value.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = selection.selectedJids || [];
+      const room = limit - current.length;
+      if (room <= 0) break;
+      const have = new Set(current);
+      const added = rankIndividualsByRecency(entries).filter((j) => !have.has(j)).slice(0, room);
+      if (added.length === 0) break;
+      const next = { ...selection, selectedJids: [...current, ...added], updatedAt: new Date().toISOString() };
+      const stored = await WhatsAppSessionModel.replaceInitialCustomerSelection(salespersonId, selection, next);
+      if (stored) {
+        selection = stored;
+        identityDiagnostic('initial_customer_selection', { status: 'pending', limit, selected: stored.selectedJids.length });
+        break;
+      }
+      // Another writer changed it first: re-read and retry against the current value
+      selection = await WhatsAppSessionModel.getInitialCustomerSelection(salespersonId);
+      if (!selection || selection.status !== 'pending') break;
+    }
+    if (!selection || selection.status !== 'pending') return selection ? entries : [];
 
     const selected = new Set(selection.selectedJids || []);
     const isSelected = (jid) =>
@@ -2577,6 +2627,11 @@ class MessageHandler {
         const rJid = normalized.remoteJid;
         batchWaIds.add(rJid);
         if (normalized.isGroup && normalized.participantJid) batchParticipantJids.add(normalized.participantJid);
+        // Verified LID->phone from Baileys participantAlt: store it (identity mapping, no customer rows)
+        if (normalized.participantLidMapping) batchLidMappings.push(normalized.participantLidMapping);
+        // Group participant still a LID: resolve via verified lid_mappings (batched with the remote LID lookup)
+        const pLid = normalized.isGroup ? normalized.participantJid : null;
+        if (pLid?.endsWith('@lid') && !(localLidToPn.get(pLid) || sessionState.lidToPn.get(pLid))) unresolvedLids.push(pLid);
         if (normalized.customerPhone) batchPhones.add(normalized.customerPhone);
         if (normalized.isLid) {
           const cachedPn = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid);
@@ -2723,7 +2778,7 @@ class MessageHandler {
           messageType: normalized.messageType,
           messageText: normalized.text,
           mediaId: mediaInfo?.mediaId || null,
-          participantJid: normalized.participantJid,
+          participantJid: resolveParticipantPhoneJid(normalized.participantJid, localLidToPn, sessionState, dbLidMap),
           participantName: normalized.participantName || (normalized.isGroup
             ? knownParticipantName(normalized.participantJid, {
                 row: existingIdentities.byWhatsappId.get(normalized.participantJid),

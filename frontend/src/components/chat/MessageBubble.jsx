@@ -13,8 +13,13 @@ import {
 } from 'lucide-react';
 import { mediaAPI } from '../../services/api';
 
-function MessageBubble({ message, repName, customerName, onOpenMedia }) {
+// Display-only guard: a participant "name" made of digits is a phone/LID, never shown as a name
+const PHONE_LIKE_NAME_RE = /^\+?[\d\s()().-]{6,}$/;
+
+function MessageBubble({ message, repName, customerName, isGroup = false, onOpenMedia }) {
   const isOutgoing = message.direction === 'outgoing';
+  const participantName =
+    message.participant_name && !PHONE_LIKE_NAME_RE.test(message.participant_name) ? message.participant_name : null;
   const type = (message.message_type || 'text').toLowerCase();
   const hasMedia = Boolean(message.media_id);
   const needsInlineMedia = hasMedia && ['image', 'video', 'audio'].includes(type);
@@ -104,7 +109,9 @@ function MessageBubble({ message, repName, customerName, onOpenMedia }) {
         {/* Sender identification label */}
         <div className="flex items-center justify-between gap-3 text-[10px] font-bold mb-1">
           <span className={isOutgoing ? 'text-emerald-800' : 'text-blue-800'}>
-            {isOutgoing ? (repName || 'Sales Representative') : (message.participant_name || customerName || 'Customer')}
+            {isOutgoing
+              ? (repName || 'Sales Representative')
+              : (participantName || (isGroup ? 'Unknown number' : customerName || 'Customer'))}
           </span>
 
           {type !== 'text' && (
