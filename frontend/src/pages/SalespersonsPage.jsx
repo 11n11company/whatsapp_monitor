@@ -16,6 +16,7 @@ import {
   Info,
 } from 'lucide-react';
 import { salespersonsAPI } from '../services/api';
+import { sseManager } from '../services/sseManager';
 import ConnectionStatusBadge from '../components/salespersons/ConnectionStatusBadge';
 import SalespersonModal from '../components/salespersons/SalespersonModal';
 import DeactivateConfirmModal from '../components/salespersons/DeactivateConfirmModal';
@@ -65,6 +66,19 @@ export default function SalespersonsPage() {
 
   useEffect(() => {
     fetchSalespersons();
+
+    const unsubSSE = sseManager.subscribe((evt) => {
+      if (!evt || !evt.salespersonId) return;
+      if (evt.type === 'connection_status' && evt.status) {
+        setSalespersons((prev) =>
+          prev.map((s) => (s.id === evt.salespersonId ? { ...s, connection_status: evt.status } : s))
+        );
+      } else if (evt.type === 'reconcile_needed') {
+        fetchSalespersons();
+      }
+    });
+
+    return () => unsubSSE();
   }, []);
 
   // Filtered salespersons calculation

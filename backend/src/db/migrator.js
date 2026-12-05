@@ -14,6 +14,8 @@ const REQUIRED_TABLES = [
   'media_attachments',
   'lid_mappings',
   'whatsapp_auth_keys',
+  'history_sync_jobs',
+  'media_download_jobs',
 ];
 
 function findSchemaFile() {

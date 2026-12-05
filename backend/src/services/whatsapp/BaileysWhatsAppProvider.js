@@ -4,16 +4,35 @@ const pino = require('pino');
 const baileys = require('@whiskeysockets/baileys');
 const WhatsAppProvider = require('./WhatsAppProvider');
 const { useEncryptedAuthState } = require('./encryptedAuthState');
+const { getCoordinator, removeCoordinator, flushAllCoordinators } = require('./AuthPersistenceCoordinator');
 const MessageHandler = require('./MessageHandler');
+const { durableSyncCoordinator } = require('./DurableSyncCoordinator');
+const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const WhatsAppAuthModel = require('../../models/whatsappAuthModel');
 const SalespersonModel = require('../../models/salespersonModel');
+const db = require('../../config/db');
+const perfLogger = require('../../utils/perfLogger');
+const config = require('../../config/env');
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
-const { DisconnectReason, Browsers, fetchLatestBaileysVersion } = baileys;
+const { DisconnectReason, Browsers, fetchLatestBaileysVersion, DEFAULT_CONNECTION_CONFIG, proto } = baileys;
+const HistorySyncType = proto?.HistorySync?.HistorySyncType || {};
 
-// Max automated reconnection attempts before marking session Disconnected
+// Max automated network reconnection attempts before marking session Disconnected/Error
 const MAX_RECONNECT_ATTEMPTS = 5;
+// Max consecutive 515 restartRequired transitions per pairing attempt to prevent infinite loops
+const MAX_RESTART_REQUIRED_ATTEMPTS = 5;
+// Shared module-level WhatsApp Web version cache & single-flight state across provider instances
+const DEFAULT_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const FALLBACK_VERSION_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes when using fallback
+let sharedVersionCache = null;
+let inFlightVersionLookup = null;
+
+function getSupportedBaileysFallbackVersion() {
+  const ver = DEFAULT_CONNECTION_CONFIG?.version;
+  return Array.isArray(ver) && ver.length === 3 ? [...ver] : null;
+}
 
 /**
  * BaileysWhatsAppProvider
@@ -21,13 +40,36 @@ const MAX_RECONNECT_ATTEMPTS = 5;
  * Uses authenticated encryption at rest (AES-256-GCM) for all session credentials.
  */
 class BaileysWhatsAppProvider extends WhatsAppProvider {
-  constructor() {
+  constructor(options = {}) {
     super('baileys');
     this.isDemo = false;
-    this.storageRoot = path.resolve(__dirname, '../../../storage/sessions');
+    this.hasManagedPersistence = true;
+    this.storageRoot =
+      options.storageRoot ||
+      (process.env.WA_SESSION_STORAGE_DIR
+        ? path.resolve(process.env.WA_SESSION_STORAGE_DIR)
+        : path.resolve(__dirname, '../../../storage/sessions'));
 
     // In-memory active socket sessions: Map<salespersonId, SessionContext>
     this.activeSessions = new Map();
+    // Single-flight connection initialization lock per salesperson: Map<salespersonId, Promise>
+    this.pendingConnections = new Map();
+    // Per-salesperson sequential DB metadata persistence state: Map<salespersonId, Object>
+    this.dbSyncQueues = new Map();
+
+    // Injectable adapters (defaulting to real Baileys & encrypted auth) for clean verification
+    this.makeSocketFn = options.makeSocketFn || makeWASocket;
+    this.fetchVersionFn = options.fetchVersionFn || fetchLatestBaileysVersion;
+    this.useAuthStateFn = options.useAuthStateFn || useEncryptedAuthState;
+    this.versionCacheTtlMs = options.versionCacheTtlMs ?? DEFAULT_VERSION_CACHE_TTL_MS;
+    this.fallbackVersionCacheTtlMs = options.fallbackVersionCacheTtlMs ?? FALLBACK_VERSION_CACHE_TTL_MS;
+    this.sessionLeaseMs = options.sessionLeaseMs ?? null;
+    this.versionTimeoutMs = options.versionTimeoutMs ?? 1000;
+    this.initialQRWaitMs = options.initialQRWaitMs ?? 250;
+    this.useSharedVersionCache = options.useSharedVersionCache !== false;
+    this.historySyncMode = (options.historySyncMode || config.historySync?.mode || 'recent').toLowerCase() === 'compatibility'
+      ? 'compatibility'
+      : 'recent';
 
     // Redacted error-only logger so protocol failures are observable without leaking keys or QR payloads
     this.logger = pino({
@@ -38,25 +80,189 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       },
     });
 
-    // Cache latest WhatsApp Web protocol version
+    // Instance mirror for backward compatibility
     this.cachedVersion = null;
+  }
+
+  static resetSharedVersionCache() {
+    sharedVersionCache = null;
+    inFlightVersionLookup = null;
+  }
+
+  /**
+   * Evaluates whether a Baileys HistorySyncNotification syncType is allowed under the active policy.
+   * Uses proto.HistorySync.HistorySyncType enum rather than opaque numeric constants.
+   * @param {number|null|undefined} syncType
+   * @param {'recent'|'compatibility'} [mode='recent']
+   * @returns {boolean}
+   */
+  static isAllowedHistorySyncType(syncType, mode = 'recent') {
+    if (syncType === HistorySyncType.INITIAL_STATUS_V3) {
+      return false;
+    }
+
+    if (mode === 'compatibility') {
+      return (
+        syncType === HistorySyncType.INITIAL_BOOTSTRAP ||
+        syncType === HistorySyncType.RECENT ||
+        syncType === HistorySyncType.PUSH_NAME ||
+        syncType === HistorySyncType.NON_BLOCKING_DATA ||
+        syncType === HistorySyncType.FULL ||
+        syncType === HistorySyncType.ON_DEMAND
+      );
+    }
+
+    // Default 'recent' policy: only bootstrap, recent chunks, push names & identity/LID mappings
+    return (
+      syncType === HistorySyncType.INITIAL_BOOTSTRAP ||
+      syncType === HistorySyncType.RECENT ||
+      syncType === HistorySyncType.PUSH_NAME ||
+      syncType === HistorySyncType.NON_BLOCKING_DATA
+    );
+  }
+
+  /**
+   * Returns socket-level Baileys history sync configuration derived from active history mode
+   */
+  getHistorySocketConfig() {
+    const mode = this.historySyncMode || 'recent';
+    const syncFullHistory = mode === 'compatibility';
+    return {
+      mode,
+      syncFullHistory,
+      shouldSyncHistoryMessage: (historyNotification) => {
+        const syncType = historyNotification?.syncType;
+        const accepted = BaileysWhatsAppProvider.isAllowedHistorySyncType(syncType, mode);
+        if (!accepted) {
+          perfLogger.logPerf('wa.history.payload_rejected', {
+            historySyncMode: mode,
+            syncType: syncType ?? null,
+          });
+        }
+        return accepted;
+      },
+    };
+  }
+
+  /**
+   * Warm up shared WhatsApp Web version cache non-blockingly at server boot
+   */
+  warmVersionCache() {
+    const cacheEntry = this.useSharedVersionCache ? sharedVersionCache : this._instanceVersionCache;
+    if (cacheEntry && Date.now() - cacheEntry.fetchedAt < cacheEntry.ttlMs) {
+      return Promise.resolve(cacheEntry.version);
+    }
+    return this._refreshVersionSingleFlight().catch(() => getSupportedBaileysFallbackVersion());
+  }
+
+  /**
+   * Single-flight remote lookup with timeout & safe Baileys default fallback
+   */
+  async _refreshVersionSingleFlight() {
+    if (this.useSharedVersionCache && inFlightVersionLookup) {
+      return inFlightVersionLookup;
+    }
+    if (!this.useSharedVersionCache && this._inFlightVersionLookup) {
+      return this._inFlightVersionLookup;
+    }
+
+    const lookupStart = Date.now();
+    const run = (async () => {
+      let timeoutId = null;
+      try {
+        const versionPromise = Promise.resolve(this.fetchVersionFn());
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Version lookup timeout')), this.versionTimeoutMs);
+        });
+
+        const res = await Promise.race([versionPromise, timeoutPromise]);
+        const resolvedVersion = Array.isArray(res?.version) ? [...res.version] : getSupportedBaileysFallbackVersion();
+        const isRemoteLatest = res?.isLatest !== false && Array.isArray(res?.version);
+        const source = isRemoteLatest ? 'remote' : 'baileys_fallback';
+        const ttlMs = isRemoteLatest ? this.versionCacheTtlMs : this.fallbackVersionCacheTtlMs;
+        const entry = { version: resolvedVersion, fetchedAt: Date.now(), ttlMs, source };
+
+        if (this.useSharedVersionCache) sharedVersionCache = entry;
+        this._instanceVersionCache = entry;
+        this.cachedVersion = resolvedVersion;
+
+        perfLogger.logPerf('wa.version.lookup', {
+          versionLookupDurationMs: Date.now() - lookupStart,
+          versionCacheHit: false,
+          source,
+          fallbackUsed: !isRemoteLatest,
+        });
+        return resolvedVersion;
+      } catch (err) {
+        const fallbackVersion = getSupportedBaileysFallbackVersion();
+        const entry = {
+          version: fallbackVersion,
+          fetchedAt: Date.now(),
+          ttlMs: this.fallbackVersionCacheTtlMs,
+          source: 'baileys_default_fallback',
+        };
+        if (this.useSharedVersionCache) sharedVersionCache = entry;
+        this._instanceVersionCache = entry;
+        this.cachedVersion = fallbackVersion;
+
+        perfLogger.logPerf('wa.version.lookup', {
+          versionLookupDurationMs: Date.now() - lookupStart,
+          versionCacheHit: false,
+          source: 'baileys_default_fallback',
+          fallbackUsed: true,
+          error: err.message,
+        });
+        return fallbackVersion;
+      } finally {
+        clearTimeout(timeoutId);
+        if (this.useSharedVersionCache) inFlightVersionLookup = null;
+        this._inFlightVersionLookup = null;
+      }
+    })();
+
+    if (this.useSharedVersionCache) inFlightVersionLookup = run;
+    else this._inFlightVersionLookup = run;
+
+    return run;
   }
 
   /**
    * Fetch and cache latest Baileys WhatsApp Web protocol version
    */
   async getLatestVersion() {
-    if (this.cachedVersion) return this.cachedVersion;
-    try {
-      const versionPromise = fetchLatestBaileysVersion();
-      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1000));
-      const { version } = await Promise.race([versionPromise, timeoutPromise]);
-      this.cachedVersion = version;
-      return version;
-    } catch (err) {
-      this.cachedVersion = [2, 3000, 1043857760];
+    // Honor explicit instance override (e.g. if set directly in unit tests)
+    const activeCache = this.useSharedVersionCache ? sharedVersionCache : this._instanceVersionCache;
+    if (this.cachedVersion && !activeCache) {
+      perfLogger.logPerf('wa.version.lookup', {
+        versionLookupDurationMs: 0,
+        versionCacheHit: true,
+        source: 'instance_cache',
+      });
       return this.cachedVersion;
     }
+
+    if (activeCache && Array.isArray(activeCache.version)) {
+      const ageMs = Date.now() - activeCache.fetchedAt;
+      if (ageMs < activeCache.ttlMs) {
+        perfLogger.logPerf('wa.version.lookup', {
+          versionLookupDurationMs: 0,
+          versionCacheHit: true,
+          source: activeCache.source || 'shared_cache',
+        });
+        return activeCache.version;
+      }
+
+      // Expired cache: return stale cached version immediately without stalling QR, refresh in background
+      this._refreshVersionSingleFlight().catch(() => {});
+      perfLogger.logPerf('wa.version.lookup', {
+        versionLookupDurationMs: 0,
+        versionCacheHit: true,
+        source: 'stale_cache_revalidating',
+      });
+      return activeCache.version;
+    }
+
+    return this._refreshVersionSingleFlight();
   }
 
   supportsQRRefresh() {
@@ -72,16 +278,242 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     return path.join(this.storageRoot, salespersonId);
   }
 
-  /**
-   * Initiate a real WhatsApp connection workflow for a salesperson
-   * @param {Object} salesperson
-   */
-  async initiateConnection(salesperson) {
-    const { id: salespersonId, name: salespersonName, phone_number: salespersonPhone } = salesperson;
+  _isDbLeaseRequired() {
+    return Boolean(db.getStatus().connected || config.env === 'production' || process.env.DB_REQUIRE_REAL === 'true');
+  }
 
-    // Check if an existing socket session is already open or connected
+  _getEffectiveSessionLeaseMs() {
+    return this.sessionLeaseMs ?? config.queues?.sessionLeaseMs ?? 45000;
+  }
+
+  async _acquireVerifiedSessionLease(salespersonId) {
+    const leaseMs = this._getEffectiveSessionLeaseMs();
+    try {
+      const leaseRes = await WhatsAppSessionModel.acquireSessionLease(
+        salespersonId,
+        durableSyncCoordinator.getInstanceId(),
+        leaseMs
+      );
+      if (!leaseRes || leaseRes.acquired !== true) {
+        return {
+          ok: false,
+          errorCode: 'SESSION_LEASE_HELD',
+          status: 'Session Owned By Active Worker',
+          message: 'WhatsApp session is currently owned by another active worker instance.',
+        };
+      }
+      const expiresAtMs = leaseRes.leaseExpiresAt
+        ? new Date(leaseRes.leaseExpiresAt).getTime()
+        : Date.now() + leaseMs;
+      return {
+        ok: true,
+        accountEpoch: Number(leaseRes.accountEpoch || 1),
+        pairedJid: leaseRes.pairedJid || null,
+        leaseExpiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + leaseMs,
+      };
+    } catch (leaseErr) {
+      perfLogger.logPerf('wa.lease.acquire_failed', {
+        salespersonId,
+        error: leaseErr.message,
+      });
+      return {
+        ok: false,
+        errorCode: 'SESSION_LEASE_DB_ERROR',
+        status: 'Error',
+        message: `Failed to acquire WhatsApp session lease: ${leaseErr.message}`,
+      };
+    }
+  }
+
+  _evictLostOwnershipSession(sessionContext, reasonMessage, errorCode = 'SESSION_LEASE_LOST') {
+    if (!sessionContext || sessionContext.cancelled) return;
+    const salespersonId = sessionContext.salespersonId;
+    sessionContext.cancelled = true;
+    clearTimeout(sessionContext.reconnectTimer);
+    this._stopSessionLeaseRenewal(sessionContext);
+    sessionContext.resolveInitialWait?.({ type: 'lease_lost' });
+    sessionContext.syncListenerUnsubscribe?.();
+    this.disposeSocket(sessionContext);
+    if (this.activeSessions.get(salespersonId) === sessionContext) {
+      this.activeSessions.delete(salespersonId);
+    }
+    this._cancelPendingDatabaseSync(salespersonId);
+    MessageHandler.cancelSalespersonQueues?.(salespersonId, errorCode);
+
+    perfLogger.logPerf('wa.lease.lost', {
+      salespersonId,
+      errorCode,
+      reason: reasonMessage,
+    });
+
+    MessageHandler.getEventBus().emit('connection:status', {
+      type: 'connection_status',
+      salespersonId,
+      status: 'Error',
+      syncStatus: sessionContext.syncStatus || 'Waiting for device pairing',
+      qrCode: null,
+      qrExpiresAt: null,
+      transportConnected: false,
+      credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+      durablyPaired: false,
+      historySyncCompleted: Boolean(sessionContext.historySyncCompleted),
+      errorCode,
+      message: reasonMessage,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  _armLeaseExpiryCutoff(sessionContext) {
+    if (!sessionContext) return;
+    if (sessionContext.sessionLeaseExpiryTimer) {
+      clearTimeout(sessionContext.sessionLeaseExpiryTimer);
+      sessionContext.sessionLeaseExpiryTimer = null;
+    }
+    if (sessionContext.cancelled || !this._isDbLeaseRequired()) return;
+    const remainingMs = Math.max(0, (sessionContext.leaseExpiresAtMs || 0) - Date.now());
+    const cutoffTimer = setTimeout(() => {
+      if (sessionContext.cancelled) return;
+      if (Date.now() >= (sessionContext.leaseExpiresAtMs || 0)) {
+        this._evictLostOwnershipSession(
+          sessionContext,
+          'WhatsApp session ownership lease expired without renewal; stopping obsolete socket.',
+          'SESSION_LEASE_EXPIRED'
+        );
+      }
+    }, remainingMs + 5);
+    if (typeof cutoffTimer.unref === 'function') {
+      cutoffTimer.unref();
+    }
+    sessionContext.sessionLeaseExpiryTimer = cutoffTimer;
+  }
+
+  _startSessionLeaseRenewal(sessionContext) {
+    this._stopSessionLeaseRenewal(sessionContext);
+    if (!sessionContext?.salespersonId || !this._isDbLeaseRequired()) return;
+    const leaseMs = this._getEffectiveSessionLeaseMs();
+    if (!sessionContext.leaseExpiresAtMs || sessionContext.leaseExpiresAtMs <= Date.now()) {
+      sessionContext.leaseExpiresAtMs = Date.now() + leaseMs;
+    }
+    this._armLeaseExpiryCutoff(sessionContext);
+
+    const renewEveryMs = Math.max(100, Math.min(15000, Math.floor(leaseMs / 3)));
+    const timer = setInterval(async () => {
+      if (sessionContext.cancelled || sessionContext._leaseRenewalInFlight) return;
+      if (!this._isDbLeaseRequired()) return;
+      sessionContext._leaseRenewalInFlight = true;
+      try {
+        const res = await WhatsAppSessionModel.acquireSessionLease(
+          sessionContext.salespersonId,
+          durableSyncCoordinator.getInstanceId(),
+          leaseMs
+        );
+        if (!res || res.acquired !== true) {
+          this._evictLostOwnershipSession(
+            sessionContext,
+            'WhatsApp session ownership lost to another worker instance; stopping obsolete socket.',
+            'SESSION_LEASE_LOST'
+          );
+          return;
+        }
+        if (Number(res.accountEpoch || 1) > Number(sessionContext.accountEpoch || 1)) {
+          this._evictLostOwnershipSession(
+            sessionContext,
+            'WhatsApp session account epoch superseded externally; stopping obsolete socket.',
+            'SESSION_EPOCH_SUPERSEDED'
+          );
+          return;
+        }
+        const nextExp = res.leaseExpiresAt
+          ? new Date(res.leaseExpiresAt).getTime()
+          : Date.now() + leaseMs;
+        sessionContext.leaseExpiresAtMs = Number.isFinite(nextExp) ? nextExp : Date.now() + leaseMs;
+        this._armLeaseExpiryCutoff(sessionContext);
+      } catch (renewErr) {
+        perfLogger.logPerf('wa.lease.renew_failed', {
+          salespersonId: sessionContext.salespersonId,
+          error: renewErr.message,
+        });
+        if (Date.now() >= (sessionContext.leaseExpiresAtMs || 0)) {
+          this._evictLostOwnershipSession(
+            sessionContext,
+            `WhatsApp session lease expired after failed renewal (${renewErr.message}); stopping obsolete socket.`,
+            'SESSION_LEASE_EXPIRED'
+          );
+        }
+      } finally {
+        sessionContext._leaseRenewalInFlight = false;
+      }
+    }, renewEveryMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    sessionContext.sessionLeaseTimer = timer;
+  }
+
+  _stopSessionLeaseRenewal(sessionContext) {
+    if (sessionContext?.sessionLeaseTimer) {
+      clearInterval(sessionContext.sessionLeaseTimer);
+      sessionContext.sessionLeaseTimer = null;
+    }
+    if (sessionContext?.sessionLeaseExpiryTimer) {
+      clearTimeout(sessionContext.sessionLeaseExpiryTimer);
+      sessionContext.sessionLeaseExpiryTimer = null;
+    }
+  }
+
+  /**
+   * Helper to safely dispose of a socket and strip listeners
+   */
+  disposeSocket(sessionContext) {
+    this._stopSessionLeaseRenewal(sessionContext);
+    if (!sessionContext?.socket) return;
+    const sock = sessionContext.socket;
+    sessionContext.socket = null;
+    try {
+      sock.ev?.removeAllListeners?.();
+    } catch {
+      // Ignore cleanup error
+    }
+    try {
+      sock.end?.();
+    } catch {
+      // Ignore close error
+    }
+  }
+
+  /**
+   * Check whether a socket & generation still own the salesperson's active session
+   */
+  isCurrentSocket(sessionContext, socket, generation) {
+    if (!sessionContext || sessionContext.cancelled) return false;
+    if (this.activeSessions.get(sessionContext.salespersonId) !== sessionContext) return false;
+    if (socket && sessionContext.socket && sessionContext.socket !== socket) return false;
+    if (generation != null && sessionContext.socketGeneration != null && sessionContext.socketGeneration !== generation) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Validate stored credentials integrity (must have keypair structures; empty/partial corruption fails check)
+   */
+  _hasValidAuthKeyMaterial(authState) {
+    const creds = authState?.state?.creds;
+    return Boolean(creds && creds.noiseKey && creds.signedIdentityKey);
+  }
+
+  /**
+   * Initiate a real WhatsApp connection workflow for a salesperson with single-flight protection
+   * @param {Object} salesperson
+   * @param {Object} [options]
+   */
+  async initiateConnection(salesperson, options = {}) {
+    const { id: salespersonId } = salesperson;
+    const { forceReset = false } = options;
+
+    // Fast path: return active connected session immediately
     const existing = this.activeSessions.get(salespersonId);
-    if (existing && existing.status === 'Connected') {
+    if (!forceReset && existing && existing.status === 'Connected' && !existing.cancelled) {
       return {
         success: true,
         status: 'Connected',
@@ -90,12 +522,18 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         isRealConnection: true,
         qrCode: null,
         qrExpiresAt: null,
-        syncStatus: existing.syncStatus || 'Connected',
+        syncStatus: existing.syncStatus || 'Initial sync pending',
+        syncProgress: existing.syncProgress || null,
+        transportConnected: existing.transportConnected ?? true,
+        credentialsPersisted: existing.credentialsPersisted ?? true,
+        durablyPaired: existing.durablyPaired ?? true,
+        historySyncCompleted: Boolean(existing.historySyncCompleted),
         message: 'Session is already connected.',
       };
     }
 
-    if (existing && existing.status === 'Waiting for QR Scan' && existing.qrCode) {
+    // Fast path: return valid unexpired pairing QR immediately
+    if (!forceReset && existing && existing.status === 'Waiting for QR Scan' && existing.qrCode && !existing.cancelled) {
       const isExpired = existing.qrExpiresAt && Date.now() > new Date(existing.qrExpiresAt).getTime();
       if (!isExpired) {
         return {
@@ -107,38 +545,248 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           qrCode: existing.qrCode,
           qrExpiresAt: existing.qrExpiresAt,
           syncStatus: existing.syncStatus || 'Waiting for device pairing',
+          syncProgress: existing.syncProgress || null,
+          transportConnected: false,
+          credentialsPersisted: Boolean(existing.credentialsPersisted),
+          durablyPaired: false,
+          historySyncCompleted: false,
           message: 'Scan the QR code in WhatsApp (Linked Devices) to pair.',
         };
       }
+      existing.status = 'QR Expired';
+      existing.qrCode = null;
     }
 
-    // Clean up existing inactive/expired socket if present
-    if (existing?.socket) {
+    // Concurrent initialization guard: join existing pending init for normal connect requests
+    const inFlight = this.pendingConnections.get(salespersonId);
+    if (inFlight && !forceReset) {
+      perfLogger.logPerf('wa.connect.duplicate_deduplicated', { salespersonId });
+      return inFlight;
+    }
+
+    // If an explicit force reset is requested while an init is pending, cancel old init and wait for release
+    if (inFlight && forceReset) {
+      if (existing) {
+        existing.cancelled = true;
+        clearTimeout(existing.reconnectTimer);
+        existing.resolveInitialWait?.({ type: 'cancelled' });
+        this.disposeSocket(existing);
+      }
+      await inFlight.catch(() => {});
+    }
+
+    const initPromise = this._initiateConnectionInternal(salesperson, options).finally(() => {
+      if (this.pendingConnections.get(salespersonId) === initPromise) {
+        this.pendingConnections.delete(salespersonId);
+      }
+    });
+
+    this.pendingConnections.set(salespersonId, initPromise);
+    return initPromise;
+  }
+
+  /**
+   * Internal single-flight connection initializer
+   * @param {Object} salesperson
+   * @param {Object} [options]
+   */
+  async _initiateConnectionInternal(salesperson, options = {}) {
+    const { id: salespersonId, name: salespersonName, phone_number: salespersonPhone } = salesperson;
+    const { forceReset = false } = options;
+
+    // Clean up any stale inactive/expired session socket
+    const existing = this.activeSessions.get(salespersonId);
+    if (existing) {
+      existing.cancelled = true;
       clearTimeout(existing.reconnectTimer);
-      try {
-        existing.socket.ev.removeAllListeners();
-        existing.socket.end();
-      } catch {
-        // Silently close
+      existing.resolveInitialWait?.({ type: 'superseded' });
+      this.disposeSocket(existing);
+      if (existing.syncListenerUnsubscribe) {
+        existing.syncListenerUnsubscribe();
       }
     }
 
-    await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
+    const connectRequestedAt = Date.now();
+    perfLogger.logPerf('wa.connect.requested', {
+      salespersonId,
+      connectRequestedAt,
+      forceReset: Boolean(forceReset),
+    });
+
     const sessionDir = this.getSessionDir(salespersonId);
+    const authLoadStart = Date.now();
+    let authInitCalls = 0;
 
-    // Initialize AES-256-GCM encrypted auth state (persisted in PostgreSQL + local disk cache)
-    let authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
+    let accountEpoch = 1;
+    let initialLeaseExpiresAtMs = null;
 
-    // If session credentials have any existing 'me' or incomplete keys but device is not connected,
-    // clear session directory to initiate a clean QR pairing handshake.
-    if (authState.state.creds?.me || !authState.state.creds?.noiseKey) {
+    if (this._isDbLeaseRequired()) {
+      const leaseCheck = await this._acquireVerifiedSessionLease(salespersonId);
+      if (!leaseCheck.ok) {
+        if (leaseCheck.errorCode === 'SESSION_LEASE_DB_ERROR') {
+          MessageHandler.getEventBus().emit('connection:status', {
+            type: 'connection_status',
+            salespersonId,
+            status: 'Error',
+            syncStatus: 'Waiting for device pairing',
+            qrCode: null,
+            qrExpiresAt: null,
+            transportConnected: false,
+            credentialsPersisted: false,
+            durablyPaired: false,
+            historySyncCompleted: false,
+            errorCode: leaseCheck.errorCode,
+            message: leaseCheck.message,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        return {
+          success: false,
+          status: leaseCheck.status,
+          provider: 'baileys',
+          isDemo: false,
+          isRealConnection: false,
+          qrCode: null,
+          qrExpiresAt: null,
+          transportConnected: false,
+          credentialsPersisted: false,
+          durablyPaired: false,
+          errorCode: leaseCheck.errorCode,
+          message: leaseCheck.message,
+        };
+      }
+      accountEpoch = leaseCheck.accountEpoch;
+      initialLeaseExpiresAtMs = leaseCheck.leaseExpiresAtMs;
+    }
+
+    // Explicit authorized reset (e.g. Refresh QR): respect lease ownership & fence cleanup strictly by bumped account_epoch
+    if (forceReset) {
+      if (this._isDbLeaseRequired()) {
+        try {
+          const bumped = await WhatsAppSessionModel.bumpAccountEpoch(salespersonId, { clearPairedJid: true });
+          accountEpoch = Number(bumped?.accountEpoch);
+          if (!Number.isFinite(accountEpoch) || accountEpoch < 2) {
+            throw new Error('Invalid account_epoch returned during explicit session reset.');
+          }
+          await HistorySyncJobModel.quarantineObsoleteJobs(salespersonId, {
+            minValidEpoch: accountEpoch,
+            reason: 'explicit_reset',
+          });
+          await WhatsAppAuthModel.clearAllForSalesperson(salespersonId, {
+            maxAccountEpoch: accountEpoch - 1,
+          });
+        } catch (resetErr) {
+          const errMessage = `Failed to fence session epoch on explicit reset: ${resetErr.message}`;
+          return {
+            success: false,
+            status: 'Error',
+            provider: 'baileys',
+            isDemo: false,
+            isRealConnection: false,
+            qrCode: null,
+            qrExpiresAt: null,
+            transportConnected: false,
+            credentialsPersisted: false,
+            durablyPaired: false,
+            errorCode: 'EPOCH_BUMP_FAILED',
+            message: errMessage,
+          };
+        }
+      } else {
+        accountEpoch = (getCoordinator(salespersonId).accountEpoch || 1) + 1;
+        await WhatsAppAuthModel.clearAllForSalesperson(salespersonId, {
+          maxAccountEpoch: accountEpoch - 1,
+        });
+      }
+      getCoordinator(salespersonId).advanceAccountEpoch(accountEpoch);
+      MessageHandler.resetSessionSyncState?.(salespersonId);
       try {
-        await authState.clearSession();
-        authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
+        if (fs.existsSync(sessionDir)) {
+          await fs.promises.rm(sessionDir, { recursive: true, force: true });
+        }
       } catch (err) {
-        console.warn(`[Baileys][${salespersonName}] Stale session cleanup notice:`, err.message);
+        console.warn(`[Baileys][${salespersonName}] Explicit auth disk reset notice:`, err.message);
       }
     }
+
+    // Load encrypted auth state ONCE for normal pairing or reconnection (preserve durable state on DB/decrypt failures)
+    let authState;
+    try {
+      authState = await this.useAuthStateFn(sessionDir, null, salespersonId, {
+        accountEpoch,
+        writerId: durableSyncCoordinator.getInstanceId(),
+      });
+      authInitCalls += 1;
+    } catch (authLoadErr) {
+      perfLogger.logPerf('wa.auth.load_failed', {
+        salespersonId,
+        code: authLoadErr.code || 'AUTH_LOAD_ERROR',
+        error: authLoadErr.message,
+      });
+      const errMessage = `Failed to load WhatsApp authentication state: ${authLoadErr.message}`;
+      MessageHandler.getEventBus().emit('connection:status', {
+        type: 'connection_status',
+        salespersonId,
+        status: 'Error',
+        syncStatus: 'Waiting for device pairing',
+        qrCode: null,
+        qrExpiresAt: null,
+        transportConnected: false,
+        credentialsPersisted: false,
+        durablyPaired: false,
+        historySyncCompleted: false,
+        message: errMessage,
+        timestamp: new Date().toISOString(),
+      });
+      await this.syncDatabaseState({
+        salespersonId,
+        status: 'Error',
+        provider: 'baileys',
+        isDemo: false,
+        qrCode: null,
+        qrExpiresAt: null,
+        message: errMessage,
+      }).catch(() => {});
+      return {
+        success: false,
+        status: 'Error',
+        provider: 'baileys',
+        isDemo: false,
+        isRealConnection: false,
+        qrCode: null,
+        qrExpiresAt: null,
+        transportConnected: false,
+        credentialsPersisted: false,
+        durablyPaired: false,
+        errorCode: authLoadErr.code || 'AUTH_LOAD_ERROR',
+        message: errMessage,
+      };
+    }
+
+    // Only reset on verified invalid/incomplete key material; NEVER wipe valid paired creds on reconnect
+    if (!this._hasValidAuthKeyMaterial(authState)) {
+      perfLogger.logPerf('wa.auth.invalid_reset', { salespersonId });
+      try {
+        if (typeof authState?.clearSession === 'function') {
+          await authState.clearSession();
+        }
+        authState = await this.useAuthStateFn(sessionDir, null, salespersonId);
+        authInitCalls += 1;
+      } catch (err) {
+        console.warn(`[Baileys][${salespersonName}] Corrupt auth cleanup notice:`, err.message);
+      }
+    }
+
+    const hasPairedCreds = Boolean(authState?.state?.creds?.me);
+    const authMode = forceReset ? 'explicit_reset' : (hasPairedCreds ? 'reconnect' : 'fresh_pairing');
+    const authLoadDurationMs = Date.now() - authLoadStart;
+
+    perfLogger.logPerf('wa.auth.loaded', {
+      salespersonId,
+      authLoadDurationMs,
+      authInitCalls,
+      authMode,
+    });
 
     const sessionContext = {
       salespersonId,
@@ -146,8 +794,12 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       salespersonPhone,
       authState,
       socket: null,
-      status: 'Initializing',
-      syncStatus: 'Waiting for device pairing',
+      socketGeneration: 0,
+      accountEpoch,
+      leaseExpiresAtMs: initialLeaseExpiresAtMs,
+      stateVersion: 0,
+      status: hasPairedCreds ? 'Connecting' : 'Initializing',
+      syncStatus: hasPairedCreds ? 'Initial sync pending' : 'Waiting for device pairing',
       syncProgress: {
         messagesProcessed: 0,
         customersDiscovered: 0,
@@ -159,29 +811,111 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       provider: 'baileys',
       isDemo: false,
       isRealConnection: false,
+      transportConnected: false,
+      credentialsPersisted: hasPairedCreds,
+      durablyPaired: false,
+      historySyncCompleted: false,
+      credPersistError: null,
+      pendingCredsSavePromise: null,
       qrCode: null,
       qrExpiresAt: null,
       reconnectAttempts: 0,
+      restartAttempts: 0,
       reconnectTimer: null,
-      message: 'Initializing real WhatsApp Web connection...',
+      cancelled: false,
+      message: hasPairedCreds
+        ? 'Reconnecting WhatsApp session using stored credentials...'
+        : 'Initializing real WhatsApp Web connection...',
       onQRAvailable: null,
+      resolveInitialWait: null,
+      dbSyncStatus: 'idle',
+      lastDbSyncError: null,
+      syncListenerUnsubscribe: null,
+      perfTimings: {
+        connectRequestedAt,
+        authLoadDurationMs,
+        authInitCalls,
+        authMode,
+        socketInitStartAt: null,
+        socketInitDurationMs: null,
+        qrGeneratedAt: null,
+        restartRequiredAt: null,
+        socketRestartStartAt: null,
+        connectedAt: null,
+        firstLiveMsgLogged: false,
+        firstHistoryLogged: false,
+      },
     };
 
+    this._attachSyncProgressTracker(sessionContext);
     this.activeSessions.set(salespersonId, sessionContext);
 
-    // Event-driven fast QR capture
-    const qrWaitPromise = new Promise((resolve) => {
-      sessionContext.onQRAvailable = (qr) => resolve(qr);
+    // Non-blocking initial metadata record queued immediately
+    const initialStateVersion = ++sessionContext.stateVersion;
+    this.scheduleDatabaseStateSync(sessionContext, {
+      stateVersion: initialStateVersion,
+      metadata: { initiatedBy: 'admin', phone: salespersonPhone },
     });
 
-    // Fast-path window: wait up to 1200ms for instant QR delivery; otherwise return Initializing without blocking
-    const fastWindowPromise = new Promise((resolve) => setTimeout(() => resolve(null), 1200));
+    // Event-driven prompt resolution for QR, Open, Error/Close, or Disconnect cancellation
+    let initialWaitTimer = null;
+    const initialWaitPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(initialWaitTimer);
+        sessionContext.resolveInitialWait = null;
+        sessionContext.onQRAvailable = null;
+        resolve(val);
+      };
+      sessionContext.resolveInitialWait = done;
+      sessionContext.onQRAvailable = (qr) => done({ type: 'qr', qr });
+    });
 
-    // Spawn the Baileys socket immediately
+    const timeoutPromise = new Promise((resolve) => {
+      if (this.initialQRWaitMs <= 0) {
+        resolve({ type: 'timeout' });
+        return;
+      }
+      initialWaitTimer = setTimeout(() => resolve({ type: 'timeout' }), this.initialQRWaitMs);
+    });
+
+    // Spawn Baileys socket
+    sessionContext.perfTimings.socketInitStartAt = Date.now();
     await this.spawnSocket(sessionContext);
+    sessionContext.perfTimings.socketInitDurationMs = Date.now() - sessionContext.perfTimings.socketInitStartAt;
+    perfLogger.logPerf('wa.socket.initialized', {
+      salespersonId,
+      socketInitDurationMs: sessionContext.perfTimings.socketInitDurationMs,
+      socketGeneration: sessionContext.socketGeneration,
+    });
 
-    // Race fast window against actual QR event
-    await Promise.race([qrWaitPromise, fastWindowPromise]);
+    if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+      clearTimeout(initialWaitTimer);
+      sessionContext.resolveInitialWait?.({ type: 'cancelled' });
+      return {
+        success: true,
+        status: sessionContext.status,
+        provider: 'baileys',
+        isDemo: false,
+        isRealConnection: false,
+        qrCode: null,
+        qrExpiresAt: null,
+        syncStatus: sessionContext.syncStatus,
+        syncProgress: sessionContext.syncProgress,
+        transportConnected: false,
+        credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+        durablyPaired: false,
+        historySyncCompleted: false,
+        message: 'Connection initialization cancelled.',
+      };
+    }
+
+    // Wait briefly only if not yet QR/Connected/Closed; clears timer immediately on event
+    await Promise.race([initialWaitPromise, timeoutPromise]);
+    clearTimeout(initialWaitTimer);
+    sessionContext.resolveInitialWait?.({ type: 'done' });
 
     return {
       success: true,
@@ -193,6 +927,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       qrExpiresAt: sessionContext.qrExpiresAt,
       syncStatus: sessionContext.syncStatus,
       syncProgress: sessionContext.syncProgress,
+      transportConnected: Boolean(sessionContext.transportConnected),
+      credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+      durablyPaired: Boolean(sessionContext.durablyPaired),
+      historySyncCompleted: Boolean(sessionContext.historySyncCompleted),
       message: sessionContext.qrCode
         ? 'Pairing QR code generated successfully. Scan using WhatsApp Linked Devices.'
         : sessionContext.message,
@@ -200,15 +938,64 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Spawns the Baileys WASocket and wires event listeners
+   * Track MessageHandler history completion events so in-memory session state stays accurate
+   */
+  _attachSyncProgressTracker(sessionContext) {
+    if (sessionContext.syncListenerUnsubscribe) {
+      sessionContext.syncListenerUnsubscribe();
+    }
+    const eventBus = MessageHandler.getEventBus();
+    const onSyncProgress = (evt) => {
+      if (!evt || evt.salespersonId !== sessionContext.salespersonId) return;
+      if (this.activeSessions.get(sessionContext.salespersonId) !== sessionContext) return;
+      if (evt.status) {
+        sessionContext.syncStatus = evt.status;
+      }
+      if (evt.progress) {
+        sessionContext.syncProgress = evt.progress;
+      }
+      if (typeof evt.historySyncCompleted === 'boolean') {
+        sessionContext.historySyncCompleted = evt.historySyncCompleted;
+      } else if (evt.status === 'Synchronization completed') {
+        sessionContext.historySyncCompleted = true;
+      }
+    };
+    eventBus.on('sync:progress', onSyncProgress);
+    sessionContext.syncListenerUnsubscribe = () => {
+      eventBus.removeListener('sync:progress', onSyncProgress);
+    };
+  }
+
+  /**
+   * Spawns the Baileys WASocket and wires generation-guarded event listeners
    * @param {Object} sessionContext
    */
   async spawnSocket(sessionContext) {
     const { salespersonId, salespersonName, salespersonPhone, authState } = sessionContext;
 
+    if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+      return;
+    }
+
+    // Prevent duplicate active sockets for the same salesperson
+    if (sessionContext.socket) {
+      perfLogger.logPerf('wa.socket.duplicate_prevented', { salespersonId });
+      this.disposeSocket(sessionContext);
+    }
+
+    const generation = (sessionContext.socketGeneration || 0) + 1;
+    sessionContext.socketGeneration = generation;
+    this._startSessionLeaseRenewal(sessionContext);
+
     try {
       const version = await this.getLatestVersion();
-      const socket = makeWASocket({
+
+      if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext || sessionContext.socketGeneration !== generation) {
+        return;
+      }
+
+      const historyPolicy = this.getHistorySocketConfig();
+      const socket = this.makeSocketFn({
         version,
         auth: authState.state,
         printQRInTerminal: false, // Security: Never print raw QR code in console logs
@@ -218,38 +1005,121 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 25000,
         emitOwnEvents: true,
-        syncFullHistory: true, // Request full companion sync so phone sends message history
-        shouldSyncHistoryMessage: () => true, // Accept all history sync payloads; backend applies the 72h cutoff
+        syncFullHistory: historyPolicy.syncFullHistory,
+        shouldSyncHistoryMessage: historyPolicy.shouldSyncHistoryMessage,
       });
 
       sessionContext.socket = socket;
+      const initialPairedJid = authState?.state?.creds?.me?.id || null;
+      if (initialPairedJid) {
+        sessionContext.pairedJid = initialPairedJid;
+      }
+      authState?.bindSocketIdentity?.({
+        socketGeneration: generation,
+        pairedJid: sessionContext.pairedJid || null,
+      });
+      MessageHandler.bindSessionIdentity?.(salespersonId, {
+        socketGeneration: generation,
+        pairedJid: sessionContext.pairedJid || null,
+      });
 
-      // Event: Save encrypted credentials when updated
+      // Event: Save encrypted credentials when updated (generation-fenced, deduplicated & flush-tracked)
       socket.ev.on('creds.update', async () => {
-        try {
-          await authState.saveCreds();
-        } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Failed to save encrypted credentials:`, err.message);
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
+        const latestPairedJid = authState?.state?.creds?.me?.id || null;
+        if (latestPairedJid && latestPairedJid !== sessionContext.pairedJid) {
+          sessionContext.pairedJid = latestPairedJid;
+          authState?.bindSocketIdentity?.({
+            socketGeneration: generation,
+            pairedJid: latestPairedJid,
+          });
+          MessageHandler.bindSessionIdentity?.(salespersonId, {
+            socketGeneration: generation,
+            pairedJid: latestPairedJid,
+          });
         }
+        const savePromise = Promise.resolve(authState.saveCreds({ socketGeneration: generation }))
+          .then(() => {
+            if (this.isCurrentSocket(sessionContext, socket, generation)) {
+              sessionContext.credentialsPersisted = true;
+              sessionContext.credPersistError = null;
+              if (authState.state?.creds?.me && sessionContext.transportConnected) {
+                sessionContext.durablyPaired = true;
+              }
+            }
+          })
+          .catch((err) => {
+            if (err?.code === 'STALE_AUTH_WRITE') return;
+            if (this.isCurrentSocket(sessionContext, socket, generation)) {
+              sessionContext.credentialsPersisted = false;
+              sessionContext.durablyPaired = false;
+              sessionContext.credPersistError = err.message;
+            }
+            console.error(`[Baileys][${salespersonName}] Failed to save encrypted credentials:`, err.message);
+          })
+          .finally(() => {
+            if (sessionContext.pendingCredsSavePromise === savePromise) {
+              sessionContext.pendingCredsSavePromise = null;
+            }
+          });
+        sessionContext.pendingCredsSavePromise = savePromise;
+        await savePromise;
       });
 
-      // Event: Connection lifecycle updates
+      // Event: Connection lifecycle updates (guarded by socket instance & generation)
       socket.ev.on('connection.update', async (update) => {
-        await this.handleConnectionUpdate(sessionContext, update);
+        await this.handleConnectionUpdate(sessionContext, update, { socket, generation });
       });
 
-      const handlerContext = { salespersonId, salespersonPhone, salespersonName, socket };
+      const handlerContext = {
+        salespersonId,
+        salespersonPhone,
+        salespersonName,
+        socket,
+        socketGeneration: generation,
+        accountEpoch: sessionContext.accountEpoch || 1,
+        pairedJid: sessionContext.pairedJid || authState?.state?.creds?.me?.id || null,
+        getPairedJid: () => sessionContext.pairedJid || authState?.state?.creds?.me?.id || null,
+        isSocketCurrent: () => this.isCurrentSocket(sessionContext, socket, generation),
+        historySyncMode: this.historySyncMode,
+      };
+
+      // Event: Baileys internal protocol history progress signal (complete/paused for INITIAL_BOOTSTRAP / RECENT)
+      socket.ev.on('messaging-history.status', (statusEvt) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
+        perfLogger.logPerf('wa.history.protocol_status', {
+          salespersonId,
+          historySyncMode: this.historySyncMode,
+          syncType: statusEvt?.syncType ?? null,
+          protocolStatus: statusEvt?.status || null,
+          explicit: Boolean(statusEvt?.explicit),
+        });
+        MessageHandler.recordProtocolHistoryStatus?.(salespersonId, statusEvt);
+      });
 
       // Event: History sync from mobile phone (Existing contacts, chats, messages, LID mappings)
       socket.ev.on('messaging-history.set', async (history) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           const msgCount = Array.isArray(history?.messages) ? history.messages.length : 0;
           const chatCount = Array.isArray(history?.chats) ? history.chats.length : 0;
           const contactCount = Array.isArray(history?.contacts) ? history.contacts.length : 0;
+          if (sessionContext.perfTimings?.connectedAt && !sessionContext.perfTimings.firstHistoryLogged) {
+            sessionContext.perfTimings.firstHistoryLogged = true;
+            perfLogger.logPerf('wa.history.first_event', {
+              salespersonId,
+              openToFirstHistoryMs: Date.now() - sessionContext.perfTimings.connectedAt,
+              historySyncMode: this.historySyncMode,
+              syncType: history?.syncType ?? null,
+              msgCount,
+              chatCount,
+              contactCount,
+            });
+          }
           console.log(
-            `[Baileys][${salespersonName}] messaging-history.set event received: ${msgCount} messages, ${chatCount} chats, ${contactCount} contacts (syncType: ${history?.syncType})`
+            `[Baileys][${salespersonName}] messaging-history.set event received: ${msgCount} messages, ${chatCount} chats, ${contactCount} contacts (syncType: ${history?.syncType}, mode: ${this.historySyncMode})`
           );
-          await MessageHandler.handleMessagingHistory(handlerContext, history);
+          await MessageHandler.acceptDurableHistoryChunk(handlerContext, history);
         } catch (err) {
           console.error(`[Baileys][${salespersonName}] Error in messaging-history.set:`, err.message);
         }
@@ -257,7 +1127,15 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Real-time Messages upsert (Live incoming & outgoing messages)
       socket.ev.on('messages.upsert', async (upsert) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
+          if (upsert?.type === 'notify' && sessionContext.perfTimings?.connectedAt && !sessionContext.perfTimings.firstLiveMsgLogged) {
+            sessionContext.perfTimings.firstLiveMsgLogged = true;
+            perfLogger.logPerf('wa.live.first_message', {
+              salespersonId,
+              openToFirstLiveMs: Date.now() - sessionContext.perfTimings.connectedAt,
+            });
+          }
           await MessageHandler.handleMessagesUpsert(handlerContext, upsert);
         } catch (err) {
           console.error(`[Baileys][${salespersonName}] Error in messages.upsert:`, err.message);
@@ -266,6 +1144,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Real-time Chats updates
       socket.ev.on('chats.upsert', async (chats) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleChatsUpsert(handlerContext, chats);
         } catch (err) {
@@ -274,6 +1153,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       });
 
       socket.ev.on('chats.update', async (chats) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleChatsUpsert(handlerContext, chats);
         } catch (err) {
@@ -283,6 +1163,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Real-time Contacts updates
       socket.ev.on('contacts.upsert', async (contacts) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleContactsUpsert(handlerContext, contacts);
         } catch (err) {
@@ -291,6 +1172,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       });
 
       socket.ev.on('contacts.update', async (contacts) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleContactsUpsert(handlerContext, contacts);
         } catch (err) {
@@ -300,6 +1182,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: Group metadata creation and update
       socket.ev.on('groups.upsert', async (groups) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleGroupsUpdate(handlerContext, groups);
         } catch (err) {
@@ -308,6 +1191,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       });
 
       socket.ev.on('groups.update', async (groups) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleGroupsUpdate(handlerContext, groups);
         } catch (err) {
@@ -317,6 +1201,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
       // Event: WhatsApp LID-to-Phone mapping update
       socket.ev.on('lid-mapping.update', async (mapping) => {
+        if (!this.isCurrentSocket(sessionContext, socket, generation)) return;
         try {
           await MessageHandler.handleLidMappingUpdate(handlerContext, mapping);
         } catch (err) {
@@ -325,9 +1210,18 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       });
     } catch (err) {
       console.error(`[Baileys][${salespersonName}] Socket spawn error:`, err.message);
+      perfLogger.logPerf('wa.connection.error', {
+        salespersonId,
+        stage: 'spawnSocket',
+        error: err.message,
+      });
       sessionContext.status = 'Error';
+      sessionContext.transportConnected = false;
       sessionContext.message = `Failed to spawn connection socket: ${err.message}`;
-      await this.syncDatabaseState(sessionContext);
+      const stateVersion = (sessionContext.stateVersion || 0) + 1;
+      sessionContext.stateVersion = stateVersion;
+      this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
+      sessionContext.resolveInitialWait?.({ type: 'error', error: err });
     }
   }
 
@@ -335,27 +1229,65 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * Handles Baileys connection.update events
    * @param {Object} sessionContext
    * @param {Object} update
+   * @param {Object} [meta] Optional socket/generation metadata for stale-event protection
    */
-  async handleConnectionUpdate(sessionContext, update) {
+  async handleConnectionUpdate(sessionContext, update, meta = {}) {
     const { connection, lastDisconnect, qr } = update;
     const { salespersonId, salespersonName } = sessionContext;
+
+    // Stale socket & cancelled session guard
+    if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+      perfLogger.logPerf('wa.socket.stale_event_ignored', { salespersonId, reason: 'inactive_or_cancelled' });
+      return;
+    }
+    if (meta.socket && sessionContext.socket && meta.socket !== sessionContext.socket) {
+      perfLogger.logPerf('wa.socket.stale_event_ignored', { salespersonId, reason: 'socket_instance_mismatch' });
+      return;
+    }
+    if (meta.generation != null && sessionContext.socketGeneration != null && meta.generation !== sessionContext.socketGeneration) {
+      perfLogger.logPerf('wa.socket.stale_event_ignored', { salespersonId, reason: 'generation_mismatch' });
+      return;
+    }
+
     const eventBus = MessageHandler.getEventBus();
 
     // 1. QR Code generated by WhatsApp
     if (qr) {
+      const hasSameUnexpiredQR = Boolean(
+        sessionContext.status === 'Waiting for QR Scan' &&
+        sessionContext.qrCode === qr &&
+        sessionContext.qrExpiresAt &&
+        Date.now() < new Date(sessionContext.qrExpiresAt).getTime()
+      );
+      if (hasSameUnexpiredQR) {
+        return;
+      }
+
+      const qrEventAt = Date.now();
+      if (sessionContext.perfTimings && !sessionContext.perfTimings.qrGeneratedAt) {
+        sessionContext.perfTimings.qrGeneratedAt = qrEventAt;
+        perfLogger.logPerf('wa.qr.generated', {
+          salespersonId,
+          qrGenDurationMs: qrEventAt - (sessionContext.perfTimings.connectRequestedAt || qrEventAt),
+        });
+      }
+
       sessionContext.status = 'Waiting for QR Scan';
       sessionContext.syncStatus = 'Waiting for device pairing';
+      sessionContext.transportConnected = false;
       sessionContext.qrCode = qr;
-      sessionContext.qrExpiresAt = new Date(Date.now() + 60 * 1000).toISOString();
+      sessionContext.qrExpiresAt = new Date(qrEventAt + 60 * 1000).toISOString();
       sessionContext.message = 'Scan the QR code in WhatsApp (Linked Devices) to pair.';
-      await this.syncDatabaseState(sessionContext);
 
-      // Instantly notify initiateConnection fast-path
+      const stateVersion = (sessionContext.stateVersion || 0) + 1;
+      sessionContext.stateVersion = stateVersion;
+
+      // Promptly wake initiateConnection & broadcast SSE BEFORE non-critical metadata DB sync
       if (typeof sessionContext.onQRAvailable === 'function') {
         sessionContext.onQRAvailable(qr);
       }
+      sessionContext.resolveInitialWait?.({ type: 'qr', qr });
 
-      // Broadcast immediately via SSE
       eventBus.emit('connection:status', {
         type: 'connection_status',
         salespersonId,
@@ -363,34 +1295,116 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         syncStatus: 'Waiting for device pairing',
         qrCode: qr,
         qrExpiresAt: sessionContext.qrExpiresAt,
+        transportConnected: false,
+        credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+        durablyPaired: false,
+        historySyncCompleted: false,
         message: sessionContext.message,
         timestamp: new Date().toISOString(),
       });
+
+      perfLogger.logPerf('wa.qr.sse_emitted', {
+        salespersonId,
+        qrToSseDurationMs: Date.now() - qrEventAt,
+      });
+
+      this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
     }
 
     // 2. Connection established (Real WhatsApp Business device paired)
     if (connection === 'open') {
+      const openEventAt = Date.now();
+      if (sessionContext.perfTimings) {
+        sessionContext.perfTimings.connectedAt = openEventAt;
+        perfLogger.logPerf('wa.connection.open', {
+          salespersonId,
+          scanToConnectionMs: sessionContext.perfTimings.qrGeneratedAt
+            ? openEventAt - sessionContext.perfTimings.qrGeneratedAt
+            : null,
+          connectToOpenMs: sessionContext.perfTimings.connectRequestedAt
+            ? openEventAt - sessionContext.perfTimings.connectRequestedAt
+            : null,
+          socketToOpenDurationMs: sessionContext.perfTimings.socketInitStartAt
+            ? openEventAt - sessionContext.perfTimings.socketInitStartAt
+            : null,
+          restartToOpenDurationMs: sessionContext.perfTimings.socketRestartStartAt
+            ? openEventAt - sessionContext.perfTimings.socketRestartStartAt
+            : null,
+        });
+      }
+
       console.log(`[Baileys] Successfully paired WhatsApp device for [${salespersonName}]`);
+
+      const credsPersisted = Boolean(
+        !sessionContext.credPersistError &&
+        (sessionContext.credentialsPersisted || sessionContext.authState?.state?.creds?.me)
+      );
+      const durablyPaired = Boolean(credsPersisted && sessionContext.authState?.state?.creds?.me);
+      const currentPaired = sessionContext.authState?.state?.creds?.me?.id || sessionContext.pairedJid || null;
+      if (currentPaired) {
+        sessionContext.pairedJid = currentPaired;
+      }
+
+      // Trigger non-blocking recovery of any pending media jobs from prior crashes/restarts
+      MessageHandler.recoverPendingMediaForSession?.({
+        salespersonId,
+        socket: sessionContext.socket,
+        socketGeneration: sessionContext.socketGeneration,
+        accountEpoch: sessionContext.accountEpoch || 1,
+        pairedJid: currentPaired,
+        isSocketCurrent: () => this.isCurrentSocket(sessionContext, sessionContext.socket, sessionContext.socketGeneration),
+      }).catch(() => {});
+      const syncCompleted = Boolean(sessionContext.historySyncCompleted);
+      const initialSyncStatus = syncCompleted
+        ? 'Synchronization completed'
+        : (sessionContext.credPersistError ? 'Credential persistence failed' : 'Initial sync pending');
+
       sessionContext.status = 'Connected';
-      sessionContext.syncStatus = 'Connected';
+      sessionContext.syncStatus = initialSyncStatus;
       sessionContext.isRealConnection = true;
+      sessionContext.transportConnected = true;
+      sessionContext.credentialsPersisted = credsPersisted;
+      sessionContext.durablyPaired = durablyPaired;
       sessionContext.qrCode = null;
       sessionContext.qrExpiresAt = null;
       sessionContext.reconnectAttempts = 0;
-      sessionContext.message = 'WhatsApp session active and monitored.';
-      await this.syncDatabaseState(sessionContext, {
-        lastConnectedAt: new Date().toISOString(),
-      });
+      sessionContext.restartAttempts = 0;
+      sessionContext.message = sessionContext.credPersistError
+        ? 'Transport connected, but credential durability check failed.'
+        : 'WhatsApp session active and monitored.';
+
+      const stateVersion = (sessionContext.stateVersion || 0) + 1;
+      sessionContext.stateVersion = stateVersion;
+
+      // Wake initiateConnection & emit SSE immediately without waiting for DB or history sync
+      sessionContext.resolveInitialWait?.({ type: 'open' });
 
       eventBus.emit('connection:status', {
         type: 'connection_status',
         salespersonId,
         status: 'Connected',
-        syncStatus: 'Connected',
+        syncStatus: sessionContext.syncStatus,
         qrCode: null,
         qrExpiresAt: null,
+        transportConnected: true,
+        credentialsPersisted: credsPersisted,
+        durablyPaired,
+        initialSyncState: syncCompleted ? 'completed' : 'pending',
+        historySyncCompleted: syncCompleted,
         message: sessionContext.message,
         timestamp: new Date().toISOString(),
+      });
+
+      perfLogger.logPerf('wa.connection.sse_emitted', {
+        salespersonId,
+        openToSseDurationMs: Date.now() - openEventAt,
+        credentialsPersisted: credsPersisted,
+        durablyPaired,
+      });
+
+      this.scheduleDatabaseStateSync(sessionContext, {
+        stateVersion,
+        lastConnectedAt: new Date().toISOString(),
       });
     }
 
@@ -399,7 +1413,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       if (sessionContext.status !== 'Waiting for QR Scan') {
         sessionContext.status = 'Connecting';
         sessionContext.message = 'Negotiating connection handshake with WhatsApp servers...';
-        await this.syncDatabaseState(sessionContext);
+        const stateVersion = (sessionContext.stateVersion || 0) + 1;
+        sessionContext.stateVersion = stateVersion;
 
         eventBus.emit('connection:status', {
           type: 'connection_status',
@@ -408,31 +1423,60 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           syncStatus: sessionContext.syncStatus,
           qrCode: sessionContext.qrCode,
           qrExpiresAt: sessionContext.qrExpiresAt,
+          transportConnected: false,
+          credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+          durablyPaired: Boolean(sessionContext.durablyPaired),
+          historySyncCompleted: Boolean(sessionContext.historySyncCompleted),
           message: sessionContext.message,
           timestamp: new Date().toISOString(),
         });
+
+        this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
       }
     }
 
     // 4. Connection closed
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+      const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+      const shouldReconnect = !isLoggedOut;
 
       console.log(`[Baileys][${salespersonName}] Connection closed. StatusCode: ${statusCode}. Reconnectable: ${shouldReconnect}`);
 
-      if (statusCode === DisconnectReason.loggedOut) {
-        // Logged out on device: purge session credentials
+      if (isLoggedOut) {
+        // Confirmed logout on device: purge session credentials
         sessionContext.status = 'Disconnected';
         sessionContext.syncStatus = 'Waiting for device pairing';
         sessionContext.isRealConnection = false;
+        sessionContext.transportConnected = false;
+        sessionContext.credentialsPersisted = false;
+        sessionContext.durablyPaired = false;
+        sessionContext.historySyncCompleted = false;
         sessionContext.qrCode = null;
         sessionContext.qrExpiresAt = null;
+        sessionContext.reconnectAttempts = 0;
+        sessionContext.restartAttempts = 0;
         sessionContext.message = 'WhatsApp session was unlinked on the mobile device.';
-        await sessionContext.authState.clearSession();
-        await this.syncDatabaseState(sessionContext, {
-          lastDisconnectedAt: new Date().toISOString(),
-        });
+
+        clearTimeout(sessionContext.reconnectTimer);
+        this._stopSessionLeaseRenewal(sessionContext);
+        if (db.getStatus().connected) {
+          const bumped = await WhatsAppSessionModel.bumpAccountEpoch(salespersonId, { clearPairedJid: true }).catch(() => null);
+          await HistorySyncJobModel.quarantineObsoleteJobs(salespersonId, { reason: 'logged_out' }).catch(() => {});
+          await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
+          if (bumped?.accountEpoch) {
+            sessionContext.accountEpoch = bumped.accountEpoch;
+          }
+        }
+        sessionContext.authState?.coordinator?.advanceAccountEpoch?.(sessionContext.accountEpoch);
+        MessageHandler.cancelSalespersonQueues?.(salespersonId, 'logged_out');
+        await sessionContext.authState?.clearSession?.({ forceAll: true });
+
+        const stateVersion = (sessionContext.stateVersion || 0) + 1;
+        sessionContext.stateVersion = stateVersion;
+
+        sessionContext.resolveInitialWait?.({ type: 'loggedOut' });
 
         eventBus.emit('connection:status', {
           type: 'connection_status',
@@ -441,16 +1485,195 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           syncStatus: 'Waiting for device pairing',
           qrCode: null,
           qrExpiresAt: null,
+          transportConnected: false,
+          credentialsPersisted: false,
+          durablyPaired: false,
+          historySyncCompleted: false,
           message: sessionContext.message,
           timestamp: new Date().toISOString(),
         });
+
+        this.scheduleDatabaseStateSync(sessionContext, {
+          stateVersion,
+          lastDisconnectedAt: new Date().toISOString(),
+        });
+      } else if (isRestartRequired) {
+        // Dedicated fast-path for Baileys DisconnectReason.restartRequired (515)
+        const restartTriggeredAt = Date.now();
+        sessionContext.restartAttempts = (sessionContext.restartAttempts || 0) + 1;
+        if (sessionContext.perfTimings) {
+          sessionContext.perfTimings.restartRequiredAt = restartTriggeredAt;
+        }
+
+        perfLogger.logPerf('wa.restart_required.triggered', {
+          salespersonId,
+          statusCode,
+          restartAttempt: sessionContext.restartAttempts,
+          qrScanToRestartDurationMs: sessionContext.perfTimings?.qrGeneratedAt
+            ? restartTriggeredAt - sessionContext.perfTimings.qrGeneratedAt
+            : null,
+        });
+
+        // Bounded 515 loop protection
+        if (sessionContext.restartAttempts > MAX_RESTART_REQUIRED_ATTEMPTS) {
+          perfLogger.logPerf('wa.restart_required.loop_prevented', {
+            salespersonId,
+            restartAttempts: sessionContext.restartAttempts,
+          });
+          clearTimeout(sessionContext.reconnectTimer);
+          this.disposeSocket(sessionContext);
+          sessionContext.status = 'Error';
+          sessionContext.transportConnected = false;
+          sessionContext.qrCode = null;
+          sessionContext.qrExpiresAt = null;
+          sessionContext.message = 'WhatsApp restart loop detected (repeated 515). Please refresh QR code to reconnect.';
+
+          const stateVersion = (sessionContext.stateVersion || 0) + 1;
+          sessionContext.stateVersion = stateVersion;
+
+          sessionContext.resolveInitialWait?.({ type: 'error' });
+
+          eventBus.emit('connection:status', {
+            type: 'connection_status',
+            salespersonId,
+            status: 'Error',
+            syncStatus: sessionContext.syncStatus,
+            qrCode: null,
+            qrExpiresAt: null,
+            transportConnected: false,
+            credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+            durablyPaired: false,
+            historySyncCompleted: false,
+            message: sessionContext.message,
+            timestamp: new Date().toISOString(),
+          });
+
+          this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
+          return;
+        }
+
+        // Preserve context & reuse paired credentials without counting 515 as network failure
+        sessionContext.status = 'Connecting';
+        sessionContext.transportConnected = false;
+        sessionContext.qrCode = null;
+        sessionContext.qrExpiresAt = null;
+        sessionContext.message = 'Pairing accepted. Completing WhatsApp handshake...';
+
+        const stateVersion = (sessionContext.stateVersion || 0) + 1;
+        sessionContext.stateVersion = stateVersion;
+
+        eventBus.emit('connection:status', {
+          type: 'connection_status',
+          salespersonId,
+          status: 'Connecting',
+          syncStatus: sessionContext.syncStatus || 'Waiting for device pairing',
+          qrCode: null,
+          qrExpiresAt: null,
+          transportConnected: false,
+          credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+          durablyPaired: false,
+          historySyncCompleted: false,
+          message: sessionContext.message,
+          timestamp: new Date().toISOString(),
+        });
+
+        this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
+
+        // Ensure required credentials & pending coalesced auth updates are flushed BEFORE restarting socket
+        const credsPersistStart = Date.now();
+        try {
+          if (sessionContext.pendingCredsSavePromise) {
+            await sessionContext.pendingCredsSavePromise;
+          }
+          if (sessionContext.authState) {
+            if (typeof sessionContext.authState.flushAuthState === 'function') {
+              await sessionContext.authState.flushAuthState({
+                reason: 'restart_required',
+                socketGeneration: meta.generation ?? sessionContext.socketGeneration,
+              });
+            } else if (typeof sessionContext.authState.saveCreds === 'function') {
+              await sessionContext.authState.saveCreds();
+            }
+          }
+          sessionContext.credentialsPersisted = true;
+          sessionContext.credPersistError = null;
+        } catch (credsErr) {
+          sessionContext.credentialsPersisted = false;
+          sessionContext.durablyPaired = false;
+          sessionContext.credPersistError = credsErr.message;
+          sessionContext.status = 'Error';
+          sessionContext.message = `Failed to persist credentials before restart: ${credsErr.message}`;
+          perfLogger.logPerf('wa.connection.error', {
+            salespersonId,
+            stage: 'restart_required_save_creds',
+            error: credsErr.message,
+          });
+          const errStateVersion = (sessionContext.stateVersion || 0) + 1;
+          sessionContext.stateVersion = errStateVersion;
+          eventBus.emit('connection:status', {
+            type: 'connection_status',
+            salespersonId,
+            status: 'Error',
+            syncStatus: sessionContext.syncStatus,
+            qrCode: null,
+            qrExpiresAt: null,
+            transportConnected: false,
+            credentialsPersisted: false,
+            durablyPaired: false,
+            historySyncCompleted: false,
+            message: sessionContext.message,
+            timestamp: new Date().toISOString(),
+          });
+          this.scheduleDatabaseStateSync(sessionContext, { stateVersion: errStateVersion });
+          return;
+        }
+
+        const credsPersistDurationMs = Date.now() - credsPersistStart;
+        perfLogger.logPerf('wa.restart_required.creds_persisted', {
+          salespersonId,
+          credsPersistDurationMs,
+          restartAttempt: sessionContext.restartAttempts,
+        });
+
+        // Re-check cancellation or stale session after async credential flush
+        if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+          return;
+        }
+        if (meta.socket && sessionContext.socket && meta.socket !== sessionContext.socket) {
+          return;
+        }
+
+        // Safely dispose obsolete socket listeners immediately and schedule prompt restart (0ms, no 2000ms backoff)
+        this.disposeSocket(sessionContext);
+        clearTimeout(sessionContext.reconnectTimer);
+        const scheduleAt = Date.now();
+        sessionContext.reconnectTimer = setTimeout(async () => {
+          if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+            return;
+          }
+          const recreateStart = Date.now();
+          if (sessionContext.perfTimings) {
+            sessionContext.perfTimings.socketRestartStartAt = recreateStart;
+          }
+          console.log(`[Baileys][${salespersonName}] Fast-restarting socket after 515 restartRequired...`);
+          await this.spawnSocket(sessionContext);
+          perfLogger.logPerf('wa.restart_required.socket_recreated', {
+            salespersonId,
+            restartSchedulingDelayMs: recreateStart - scheduleAt,
+            restartToSocketDurationMs: Date.now() - restartTriggeredAt,
+            credsPersistDurationMs,
+            restartAttempt: sessionContext.restartAttempts,
+          });
+        }, 0);
       } else if (shouldReconnect) {
-        // If we already have a valid unexpired QR code waiting for scan, preserve Waiting for QR Scan status
+        // Network / transient failure: preserve existing bounded reconnect backoff
         const hasValidQR = Boolean(
           sessionContext.qrCode &&
           sessionContext.qrExpiresAt &&
           Date.now() < new Date(sessionContext.qrExpiresAt).getTime()
         );
+
+        sessionContext.transportConnected = false;
 
         if (sessionContext.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           sessionContext.reconnectAttempts += 1;
@@ -461,18 +1684,21 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             sessionContext.message = `Connection interrupted. Reconnecting (attempt ${sessionContext.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`;
           }
 
+          perfLogger.logPerf('wa.connection.error', {
+            salespersonId,
+            stage: 'network_close_backoff',
+            statusCode: statusCode ?? null,
+            reconnectAttempt: sessionContext.reconnectAttempts,
+            backoffDelayMs: delay,
+          });
+
           clearTimeout(sessionContext.reconnectTimer);
           sessionContext.reconnectTimer = setTimeout(async () => {
-            console.log(`[Baileys][${salespersonName}] Reconnecting socket...`);
-            // Clean up old socket before reconnecting
-            if (sessionContext.socket) {
-              try {
-                sessionContext.socket.ev.removeAllListeners();
-                sessionContext.socket.end();
-              } catch {
-                // Silently close
-              }
+            if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+              return;
             }
+            console.log(`[Baileys][${salespersonName}] Reconnecting socket...`);
+            this.disposeSocket(sessionContext);
             await this.spawnSocket(sessionContext);
           }, delay);
         } else {
@@ -483,7 +1709,18 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             sessionContext.status = 'Error';
             sessionContext.message = 'Connection attempt timed out. Please click Refresh QR Code to retry.';
           }
-          await this.syncDatabaseState(sessionContext);
+
+          perfLogger.logPerf('wa.connection.error', {
+            salespersonId,
+            stage: 'reconnect_exhausted',
+            statusCode: statusCode ?? null,
+            reconnectAttempts: sessionContext.reconnectAttempts,
+          });
+
+          const stateVersion = (sessionContext.stateVersion || 0) + 1;
+          sessionContext.stateVersion = stateVersion;
+
+          sessionContext.resolveInitialWait?.({ type: 'error' });
 
           eventBus.emit('connection:status', {
             type: 'connection_status',
@@ -492,36 +1729,185 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             syncStatus: sessionContext.syncStatus,
             qrCode: null,
             qrExpiresAt: null,
+            transportConnected: false,
+            credentialsPersisted: Boolean(sessionContext.credentialsPersisted),
+            durablyPaired: false,
+            historySyncCompleted: Boolean(sessionContext.historySyncCompleted),
             message: sessionContext.message,
             timestamp: new Date().toISOString(),
           });
-        }
-      } else {
-        sessionContext.status = 'Disconnected';
-        sessionContext.message = 'Session closed.';
-        await this.syncDatabaseState(sessionContext);
 
-        eventBus.emit('connection:status', {
-          type: 'connection_status',
-          salespersonId,
-          status: 'Disconnected',
-          syncStatus: 'Waiting for device pairing',
-          qrCode: null,
-          qrExpiresAt: null,
-          message: sessionContext.message,
-          timestamp: new Date().toISOString(),
-        });
+          this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
+        }
       }
     }
   }
 
   /**
-   * Synchronizes active session context with PostgreSQL
+   * Queues non-blocking session metadata persistence with coalescing, stale-version guards & retry reconciliation
+   * @param {Object} sessionContext
+   * @param {Object} [options]
+   */
+  scheduleDatabaseStateSync(sessionContext, options = {}) {
+    const salespersonId = sessionContext.salespersonId;
+    const stateVersion = options.stateVersion ?? ((sessionContext.stateVersion || 0) + 1);
+    sessionContext.stateVersion = Math.max(sessionContext.stateVersion || 0, stateVersion);
+
+    let queue = this.dbSyncQueues.get(salespersonId);
+    if (!queue) {
+      queue = {
+        running: false,
+        latestVersion: 0,
+        latestSnapshot: null,
+        idlePromise: null,
+        resolveIdle: null,
+      };
+      this.dbSyncQueues.set(salespersonId, queue);
+    }
+
+    if (stateVersion < queue.latestVersion) {
+      return;
+    }
+
+    queue.latestVersion = stateVersion;
+    queue.latestSnapshot = {
+      stateVersion,
+      salespersonId,
+      status: sessionContext.status,
+      provider: sessionContext.provider || 'baileys',
+      isDemo: Boolean(sessionContext.isDemo),
+      qrCode: sessionContext.qrCode ?? null,
+      qrExpiresAt: sessionContext.qrExpiresAt ?? null,
+      errorMessage: sessionContext.status === 'Error' ? sessionContext.message : null,
+      syncStatus: sessionContext.syncStatus || null,
+      syncProgress: sessionContext.syncProgress ? { ...sessionContext.syncProgress } : null,
+      lastConnectedAt: options.lastConnectedAt || null,
+      lastDisconnectedAt: options.lastDisconnectedAt || null,
+      metadata: options.metadata || null,
+    };
+
+    if (!queue.idlePromise) {
+      queue.idlePromise = new Promise((resolve) => {
+        queue.resolveIdle = resolve;
+      });
+    }
+
+    if (!queue.running) {
+      queue.running = true;
+      this._drainDatabaseSyncQueue(salespersonId, sessionContext, queue);
+    }
+  }
+
+  /**
+   * Sequentially flushes the newest pending metadata snapshot with bounded retries
+   */
+  async _drainDatabaseSyncQueue(salespersonId, sessionContext, queue) {
+    const retryDelays = [150, 500];
+    try {
+      while (queue.latestSnapshot) {
+        const snapshot = queue.latestSnapshot;
+        queue.latestSnapshot = null;
+
+        // Drop stale snapshots superseded before execution
+        if (snapshot.stateVersion < queue.latestVersion) {
+          continue;
+        }
+
+        const startMs = Date.now();
+        let attempt = 0;
+        let persisted = false;
+
+        while (attempt <= retryDelays.length && !persisted) {
+          // If a newer snapshot arrived during retry wait, abort older retry and process newest
+          if (queue.latestSnapshot && queue.latestSnapshot.stateVersion > snapshot.stateVersion) {
+            break;
+          }
+          if (snapshot.stateVersion < queue.latestVersion) {
+            break;
+          }
+
+          try {
+            await this.syncDatabaseState(snapshot, {
+              lastConnectedAt: snapshot.lastConnectedAt,
+              lastDisconnectedAt: snapshot.lastDisconnectedAt,
+              metadata: snapshot.metadata,
+              throwOnError: true,
+            });
+            persisted = true;
+            sessionContext.dbSyncStatus = 'synced';
+            sessionContext.lastDbSyncError = null;
+            perfLogger.logPerf('wa.db_sync.completed', {
+              salespersonId,
+              stateVersion: snapshot.stateVersion,
+              status: snapshot.status,
+              dbSyncDurationMs: Date.now() - startMs,
+              retryCount: attempt,
+            });
+          } catch (err) {
+            attempt += 1;
+            sessionContext.dbSyncStatus = attempt <= retryDelays.length ? 'retrying' : 'failed';
+            sessionContext.lastDbSyncError = err.message;
+            perfLogger.logPerf('wa.db_sync.error', {
+              salespersonId,
+              stateVersion: snapshot.stateVersion,
+              status: snapshot.status,
+              attempt,
+              error: err.message,
+            });
+
+            if (attempt <= retryDelays.length && !queue.latestSnapshot && snapshot.stateVersion >= queue.latestVersion) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt - 1]));
+            } else {
+              break;
+            }
+          }
+        }
+      }
+    } finally {
+      queue.running = false;
+      const resolve = queue.resolveIdle;
+      queue.resolveIdle = null;
+      queue.idlePromise = null;
+      if (resolve) resolve();
+    }
+  }
+
+  /**
+   * Returns true if background DB metadata sync is still active or queued
+   */
+  isDbSyncPending(salespersonId) {
+    const queue = this.dbSyncQueues.get(salespersonId);
+    return Boolean(queue && (queue.running || queue.latestSnapshot));
+  }
+
+  /**
+   * Awaits any queued background metadata DB sync (useful in tests & graceful shutdown)
+   */
+  async waitForDatabaseSync(salespersonId) {
+    const queue = this.dbSyncQueues.get(salespersonId);
+    if (queue?.idlePromise) {
+      await queue.idlePromise;
+    }
+  }
+
+  /**
+   * Cancels queued background metadata persistence (used by explicit disconnect/purge)
+   */
+  _cancelPendingDatabaseSync(salespersonId) {
+    const queue = this.dbSyncQueues.get(salespersonId);
+    if (queue) {
+      queue.latestVersion = Number.MAX_SAFE_INTEGER;
+      queue.latestSnapshot = null;
+    }
+  }
+
+  /**
+   * Synchronizes session snapshot with PostgreSQL
    * @param {Object} sessionContext
    * @param {Object} [extra]
    */
   async syncDatabaseState(sessionContext, extra = {}) {
-    const { salespersonId, status, provider, isDemo, qrCode, qrExpiresAt, message, syncStatus, syncProgress } = sessionContext;
+    const { salespersonId, status, provider, isDemo, qrCode, qrExpiresAt, message, errorMessage, syncStatus, syncProgress } = sessionContext;
     try {
       await WhatsAppSessionModel.upsertSession({
         salespersonId,
@@ -530,11 +1916,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         isDemo,
         qrCode,
         qrExpiresAt,
-        errorMessage: status === 'Error' ? message : null,
+        errorMessage: errorMessage !== undefined ? errorMessage : (status === 'Error' ? message : null),
         syncStatus: syncStatus || null,
         syncProgress: syncProgress || null,
+        metadata: extra.metadata || {},
         lastConnectedAt: extra.lastConnectedAt || null,
         lastDisconnectedAt: extra.lastDisconnectedAt || null,
+        accountEpoch: sessionContext.accountEpoch || null,
+        pairedJid: sessionContext.pairedJid !== undefined ? sessionContext.pairedJid : undefined,
       });
 
       await SalespersonModel.update(salespersonId, {
@@ -542,6 +1931,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       });
     } catch (err) {
       console.error(`[Baileys] DB state sync error for ${salespersonId}:`, err.message);
+      if (extra.throwOnError) {
+        throw err;
+      }
     }
   }
 
@@ -566,6 +1958,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           qrExpiresAt: dbSession.qr_expires_at,
           syncStatus: dbSession.sync_status || 'Waiting for device pairing',
           syncProgress: dbSession.sync_progress || null,
+          transportConnected: dbSession.status === 'Connected',
+          credentialsPersisted: dbSession.status === 'Connected',
+          durablyPaired: dbSession.status === 'Connected',
+          historySyncCompleted: dbSession.sync_status === 'Synchronization completed',
           message: dbSession.error_message || 'Persisted session state loaded.',
         };
       }
@@ -578,6 +1974,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         qrExpiresAt: null,
         syncStatus: 'Waiting for device pairing',
         syncProgress: null,
+        transportConnected: false,
+        credentialsPersisted: false,
+        durablyPaired: false,
+        historySyncCompleted: false,
         message: 'No active WhatsApp session found for this salesperson.',
       };
     }
@@ -600,6 +2000,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       qrExpiresAt: session.qrExpiresAt,
       syncStatus: session.syncStatus || 'Waiting for device pairing',
       syncProgress: session.syncProgress || null,
+      transportConnected: Boolean(session.transportConnected),
+      credentialsPersisted: Boolean(session.credentialsPersisted),
+      durablyPaired: Boolean(session.durablyPaired),
+      historySyncCompleted: Boolean(session.historySyncCompleted),
       message: session.message,
     };
   }
@@ -622,7 +2026,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Refresh/Regenerate QR code
+   * Explicit authorized reset & regenerate QR code
    * @param {string} salespersonId
    */
   async refreshQRCode(salespersonId) {
@@ -633,17 +2037,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       throw new Error('Salesperson not found.');
     }
 
-    // End active socket and re-initiate
-    if (session?.socket) {
-      try {
-        session.socket.ev.removeAllListeners();
-        session.socket.end();
-      } catch {
-        // Silently close
-      }
+    if (session) {
+      session.cancelled = true;
+      clearTimeout(session.reconnectTimer);
+      session.resolveInitialWait?.({ type: 'refresh' });
+      this.disposeSocket(session);
     }
 
-    return this.initiateConnection(salesperson);
+    return this.initiateConnection(salesperson, { forceReset: true, mode: 'explicit_reset' });
   }
 
   /**
@@ -651,21 +2052,30 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @param {string} salespersonId
    */
   async disconnect(salespersonId) {
+    this._cancelPendingDatabaseSync(salespersonId);
+    MessageHandler.cancelSalespersonQueues?.(salespersonId, 'admin_disconnect');
+    MessageHandler.clearSessionIdentityCache?.(salespersonId);
     const session = this.activeSessions.get(salespersonId);
     if (session) {
+      session.cancelled = true;
       clearTimeout(session.reconnectTimer);
-      if (session.socket) {
-        try {
-          session.socket.ev.removeAllListeners();
-          session.socket.end(new Error('Admin initiated disconnect'));
-        } catch {
-          // Silently close
-        }
-      }
+      session.resolveInitialWait?.({ type: 'disconnected' });
+      session.syncListenerUnsubscribe?.();
+      this.disposeSocket(session);
       this.activeSessions.delete(salespersonId);
+      if (session.authState && typeof session.authState.flushAuthState === 'function') {
+        await session.authState
+          .flushAuthState({ reason: 'admin_disconnect', socketGeneration: session.socketGeneration })
+          .catch((err) => {
+            console.warn(`[Baileys][${salespersonId}] Auth flush warning on disconnect:`, err.message);
+          });
+      }
     }
 
     await WhatsAppSessionModel.markDisconnected(salespersonId);
+    if (db.getStatus().connected) {
+      await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
+    }
     await SalespersonModel.update(salespersonId, {
       connection_status: 'Disconnected',
     });
@@ -680,14 +2090,18 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Recovers an existing salesperson session using stored encrypted credentials
+   * Recovers an existing salesperson session using stored encrypted credentials (single auth load)
    * @param {Object} salesperson
    * @returns {Promise<boolean>}
    */
   async recoverSession(salesperson) {
     const { id: salespersonId, name: salespersonName, phone_number: salespersonPhone } = salesperson;
 
-    // Check if socket already exists and is active in memory to avoid duplicate sockets
+    // Check if socket already exists or initialization is in flight to avoid duplicate sockets
+    if (this.pendingConnections.has(salespersonId)) {
+      console.log(`[Baileys][${salespersonName}] Connection initialization already pending, skipping duplicate recovery.`);
+      return true;
+    }
     if (this.activeSessions.has(salespersonId)) {
       const existing = this.activeSessions.get(salespersonId);
       if (existing?.socket) {
@@ -696,7 +2110,6 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
     }
 
-    await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
     const sessionDir = this.getSessionDir(salespersonId);
     const credsFile = path.join(sessionDir, 'creds.enc');
     const legacyCredsFile = path.join(sessionDir, 'creds.json.enc');
@@ -719,11 +2132,39 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     }
 
     try {
-      // Initialize AES-256-GCM encrypted auth state (restoring from PostgreSQL if disk was wiped)
-      const authState = await useEncryptedAuthState(sessionDir, null, salespersonId);
+      const authLoadStart = Date.now();
+      let recoverEpoch = 1;
+      let recoverLeaseExpiresAtMs = null;
+      let dbSess = null;
+      if (this._isDbLeaseRequired()) {
+        const leaseCheck = await this._acquireVerifiedSessionLease(salespersonId);
+        if (!leaseCheck.ok) {
+          console.warn(
+            `[Baileys][${salespersonName}] Recovery blocked (${leaseCheck.errorCode}): ${leaseCheck.message}`
+          );
+          return false;
+        }
+        recoverEpoch = leaseCheck.accountEpoch;
+        recoverLeaseExpiresAtMs = leaseCheck.leaseExpiresAtMs;
+        dbSess = await WhatsAppSessionModel.findBySalespersonId(salespersonId);
+      }
+      const authState = await this.useAuthStateFn(sessionDir, null, salespersonId, {
+        accountEpoch: recoverEpoch,
+        writerId: durableSyncCoordinator.getInstanceId(),
+      });
+      const authLoadDurationMs = Date.now() - authLoadStart;
+      perfLogger.logPerf('wa.auth.loaded', {
+        salespersonId,
+        authLoadDurationMs,
+        authInitCalls: 1,
+        authMode: 'recovery',
+      });
 
-      // Only attempt socket recovery if credentials represent a paired device
-      if (!authState.state.creds?.me) {
+      // Only attempt socket recovery if credentials represent a paired device with valid key material
+      if (!authState.state.creds?.me || !this._hasValidAuthKeyMaterial(authState)) {
+        if (db.getStatus().connected) {
+          await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
+        }
         console.log(`[Baileys][${salespersonName}] Unpaired credentials found on disk. Marking Not Connected.`);
         await this.syncDatabaseState({
           salespersonId,
@@ -737,25 +2178,71 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         return false;
       }
 
+      const recoveredPairedJid = authState.state.creds?.me?.id || dbSess?.paired_jid || null;
+      if (db.getStatus().connected && recoveredPairedJid && !dbSess?.paired_jid) {
+        db.query(
+          `UPDATE whatsapp_sessions SET paired_jid = $1, updated_at = CURRENT_TIMESTAMP WHERE salesperson_id = $2 AND paired_jid IS NULL;`,
+          [recoveredPairedJid, salespersonId]
+        ).catch(() => {});
+      }
+
       const sessionContext = {
         salespersonId,
         salespersonName,
         salespersonPhone,
         authState,
         socket: null,
+        socketGeneration: 0,
+        accountEpoch: recoverEpoch,
+        leaseExpiresAtMs: recoverLeaseExpiresAtMs,
+        pairedJid: recoveredPairedJid,
+        stateVersion: 0,
         status: 'Connecting',
-        syncStatus: 'Connected',
+        syncStatus: 'Initial sync pending',
+        syncProgress: {
+          messagesProcessed: 0,
+          customersDiscovered: 0,
+          startDate: null,
+          endDate: null,
+          lastSyncAt: null,
+          error: null,
+        },
         provider: 'baileys',
         isDemo: false,
         isRealConnection: false,
+        transportConnected: false,
+        credentialsPersisted: true,
+        durablyPaired: true,
+        historySyncCompleted: false,
+        credPersistError: null,
+        pendingCredsSavePromise: null,
         qrCode: null,
         qrExpiresAt: null,
         reconnectAttempts: 0,
+        restartAttempts: 0,
         reconnectTimer: null,
+        cancelled: false,
         message: 'Recovering WhatsApp session after backend restart...',
+        syncListenerUnsubscribe: null,
+        perfTimings: {
+          connectRequestedAt: Date.now(),
+          authLoadDurationMs,
+          authInitCalls: 1,
+          authMode: 'recovery',
+          socketInitStartAt: Date.now(),
+          socketInitDurationMs: null,
+          qrGeneratedAt: null,
+          restartRequiredAt: null,
+          socketRestartStartAt: null,
+          connectedAt: null,
+          firstLiveMsgLogged: false,
+          firstHistoryLogged: false,
+        },
       };
 
+      this._attachSyncProgressTracker(sessionContext);
       this.activeSessions.set(salespersonId, sessionContext);
+      this._startSessionLeaseRenewal(sessionContext);
       await this.spawnSocket(sessionContext);
       return true;
     } catch (err) {
@@ -779,6 +2266,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @returns {Promise<{ recovered: number, total: number }>}
    */
   async recoverAllSessions() {
+    // Non-blocking startup recovery of durable history/media jobs and expired leases
+    durableSyncCoordinator.recoverOnStartup().catch((err) => {
+      console.warn('[Baileys] Durable startup queue recovery notice:', err.message);
+    });
+
     const activeSessions = await WhatsAppSessionModel.findActiveSessions();
     if (!activeSessions || activeSessions.length === 0) {
       return { recovered: 0, total: 0 };
@@ -801,25 +2293,29 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Completely purge session socket and all session credentials on disk
+   * Completely purge session socket and all session credentials on disk & database
    * @param {string} salespersonId
    */
   async purgeSession(salespersonId) {
+    this._cancelPendingDatabaseSync(salespersonId);
+    removeCoordinator(salespersonId);
+    MessageHandler.cancelSalespersonQueues?.(salespersonId, 'session_purged');
+    MessageHandler.clearSessionIdentityCache?.(salespersonId);
     const session = this.activeSessions.get(salespersonId);
     if (session) {
+      session.cancelled = true;
       clearTimeout(session.reconnectTimer);
-      if (session.socket) {
-        try {
-          session.socket.ev.removeAllListeners();
-          session.socket.end();
-        } catch {
-          // Silently close
-        }
-      }
+      session.resolveInitialWait?.({ type: 'purged' });
+      session.syncListenerUnsubscribe?.();
+      this.disposeSocket(session);
       this.activeSessions.delete(salespersonId);
     }
 
     await WhatsAppAuthModel.clearAllForSalesperson(salespersonId);
+    if (db.getStatus().connected) {
+      await HistorySyncJobModel.quarantineObsoleteJobs(salespersonId, { reason: 'session_purged' }).catch(() => {});
+      await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
+    }
     const sessionDir = this.getSessionDir(salespersonId);
     if (fs.existsSync(sessionDir)) {
       try {
@@ -832,24 +2328,42 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Graceful shutdown of all active sockets
+   * Graceful shutdown of all active sockets, authentication flush barrier, and bounded queue drain
    */
   async shutdownAll() {
+    const activeIds = Array.from(this.activeSessions.keys());
     console.log(`[Baileys] Shutting down ${this.activeSessions.size} active WhatsApp sockets...`);
-    for (const [id, session] of this.activeSessions.entries()) {
+    for (const [, session] of this.activeSessions.entries()) {
+      session.cancelled = true;
       clearTimeout(session.reconnectTimer);
-      if (session.socket) {
-        try {
-          session.socket.ev.removeAllListeners();
-          session.socket.end();
-        } catch {
-          // Ignore
-        }
-      }
+      this._stopSessionLeaseRenewal(session);
+      session.resolveInitialWait?.({ type: 'shutdown' });
+      session.syncListenerUnsubscribe?.();
+      this.disposeSocket(session);
     }
     this.activeSessions.clear();
+    this.pendingConnections.clear();
+
+    const [authShutdownRes] = await Promise.all([
+      flushAllCoordinators({ graceMs: config.authPersistence?.flushTimeoutMs }).catch((err) => ({
+        flushedCleanly: false,
+        error: err.message,
+      })),
+      MessageHandler.shutdownQueues?.({ graceMs: config.queues?.shutdownGraceMs }),
+    ]);
+
+    if (db.getStatus().connected && activeIds.length > 0) {
+      const ownerId = durableSyncCoordinator.getInstanceId();
+      await Promise.all(
+        activeIds.map((spId) => WhatsAppSessionModel.releaseSessionLease(spId, ownerId).catch(() => {}))
+      );
+    }
+
+    if (authShutdownRes && !authShutdownRes.flushedCleanly) {
+      console.warn('[Baileys] Incomplete auth persistence flush detected during shutdown:', JSON.stringify(authShutdownRes));
+    }
+    return authShutdownRes;
   }
 }
 
 module.exports = BaileysWhatsAppProvider;
-

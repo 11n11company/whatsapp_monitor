@@ -3,7 +3,9 @@ const path = require('path');
 const crypto = require('crypto');
 const MediaModel = require('../../models/mediaModel');
 
-const MEDIA_STORAGE_DIR = path.resolve(__dirname, '../../../storage/media');
+const MEDIA_STORAGE_DIR = process.env.WA_MEDIA_STORAGE_DIR
+  ? path.resolve(process.env.WA_MEDIA_STORAGE_DIR)
+  : path.resolve(__dirname, '../../../storage/media');
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB max file size
 
 // Ensure private media storage directory exists
@@ -222,6 +224,11 @@ class MediaService {
    * @returns {Promise<Buffer|null>}
    */
   static async downloadBaileysMedia(rawMsg, socket = null) {
+    const detailed = await this.downloadBaileysMediaDetailed(rawMsg, socket);
+    return detailed.buffer;
+  }
+
+  static async downloadBaileysMediaDetailed(rawMsg, socket = null) {
     try {
       const baileys = require('@whiskeysockets/baileys');
       const downloadMedia = baileys.downloadMediaMessage;
@@ -234,12 +241,16 @@ class MediaService {
             reuploadRequest: socket?.updateMediaMessage,
           }
         );
-        return buffer;
+        return { buffer: Buffer.isBuffer(buffer) ? buffer : null, expired: false, error: null };
       }
+      return { buffer: null, expired: false, error: 'downloadMediaMessage_unavailable' };
     } catch (err) {
-      console.warn('[MediaService] Baileys download media message notice:', err.message);
+      const msg = String(err?.message || 'download_failed');
+      const status = err?.output?.statusCode || err?.statusCode || err?.response?.status || null;
+      const expired = status === 403 || status === 404 || status === 410 || /403|404|410|expired|gone/i.test(msg);
+      console.warn('[MediaService] Baileys download media message notice:', msg);
+      return { buffer: null, expired, error: msg };
     }
-    return null;
   }
 }
 

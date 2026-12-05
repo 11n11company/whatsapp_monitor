@@ -6,12 +6,9 @@ const API_BASE_URL =
     ? 'https://whatsappmonitor-production.up.railway.app/api'
     : '/api');
 
-// Use direct backend origin for long-lived EventSource SSE connections in production to avoid proxy timeouts
+// Derive SSE base from explicit override or active API_BASE_URL so same-origin staging/local builds never leak to production
 const SSE_BASE_URL =
-  import.meta.env.VITE_SSE_BASE_URL ||
-  (import.meta.env.PROD
-    ? 'https://whatsappmonitor-production.up.railway.app/api'
-    : API_BASE_URL);
+  import.meta.env.VITE_SSE_BASE_URL || API_BASE_URL;
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -20,6 +17,70 @@ const api = axios.create({
   },
   timeout: 20000,
 });
+
+// In-flight GET request deduplication map (only shares un-aborted GET calls for current session)
+const inFlightGets = new Map();
+const mediaTicketCache = new Map(); // mediaId -> { ticket, expiresAt }
+const MAX_MEDIA_TICKET_CACHE = 400;
+const MEDIA_TICKET_TTL_MS = 4 * 60 * 1000;
+
+const apiMetrics = {
+  totalRequests: 0,
+  deduplicatedGets: 0,
+  abortedRequests: 0,
+  mediaTicketCacheHits: 0,
+};
+
+export function getApiMetrics() {
+  return { ...apiMetrics };
+}
+
+export function clearPrivateClientCaches() {
+  inFlightGets.clear();
+  mediaTicketCache.clear();
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+    try {
+      navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_PRIVATE_CACHES' });
+    } catch {
+      // Ignore SW message errors
+    }
+  }
+}
+
+function buildGetKey(url, params) {
+  const token = localStorage.getItem('wm_auth_token') || '';
+  const tokenTag = token ? token.slice(-10) : 'anon';
+  const paramStr = params ? JSON.stringify(Object.entries(params).sort()) : '';
+  return `${url}?${paramStr}::${tokenTag}`;
+}
+
+function dedupGet(url, config = {}) {
+  // Never share requests that carry an individual AbortSignal
+  if (config.signal || config.skipDedup) {
+    apiMetrics.totalRequests++;
+    return api.get(url, config).then((res) => res.data);
+  }
+
+  const key = buildGetKey(url, config.params);
+  const existing = inFlightGets.get(key);
+  if (existing) {
+    apiMetrics.deduplicatedGets++;
+    return existing;
+  }
+
+  apiMetrics.totalRequests++;
+  const reqPromise = api
+    .get(url, config)
+    .then((res) => res.data)
+    .finally(() => {
+      if (inFlightGets.get(key) === reqPromise) {
+        inFlightGets.delete(key);
+      }
+    });
+
+  inFlightGets.set(key, reqPromise);
+  return reqPromise;
+}
 
 // Request interceptor to attach JWT token to all outgoing requests
 api.interceptors.request.use(
@@ -30,19 +91,21 @@ api.interceptors.request.use(
     }
     return config;
   },
-  (error) => {
-    return Promise.reject(error);
-  }
+  (error) => Promise.reject(error)
 );
 
 // Response interceptor to catch 401 Unauthorized errors
 api.interceptors.response.use(
   (response) => response,
   (error) => {
+    if (axios.isCancel?.(error) || error?.code === 'ERR_CANCELED') {
+      apiMetrics.abortedRequests++;
+    }
     if (error.response && error.response.status === 401) {
-      // Clear expired credentials and notify listeners
+      clearPrivateClientCaches();
       localStorage.removeItem('wm_auth_token');
       localStorage.removeItem('wm_user_data');
+      window.dispatchEvent(new CustomEvent('wm:auth-unauthorized'));
       if (window.location.pathname !== '/login') {
         window.location.href = '/login?expired=1';
       }
@@ -53,15 +116,15 @@ api.interceptors.response.use(
 
 export const authAPI = {
   login: async (credentials) => {
+    apiMetrics.totalRequests++;
     const res = await api.post('/auth/login', credentials);
     return res.data;
   },
-  getMe: async () => {
-    const res = await api.get('/auth/me');
-    return res.data;
-  },
+  getMe: async () => dedupGet('/auth/me'),
   logout: async () => {
+    clearPrivateClientCaches();
     try {
+      apiMetrics.totalRequests++;
       await api.post('/auth/logout');
     } catch {
       // Silently catch network failures during logout
@@ -71,68 +134,67 @@ export const authAPI = {
     }
   },
   changePassword: async ({ currentPassword, newPassword }) => {
+    apiMetrics.totalRequests++;
     const res = await api.post('/auth/change-password', { currentPassword, newPassword });
     return res.data;
   },
 };
 
+export const dashboardAPI = {
+  getOverview: async (config = {}) => dedupGet('/dashboard/overview', config),
+};
+
 export const salespersonsAPI = {
-  getAll: async (params = {}) => {
-    const res = await api.get('/salespersons', { params });
-    return res.data;
-  },
-  getById: async (id) => {
-    const res = await api.get(`/salespersons/${id}`);
-    return res.data;
-  },
+  getAll: async (params = {}, config = {}) => dedupGet('/salespersons', { params, ...config }),
+  getById: async (id, config = {}) => dedupGet(`/salespersons/${id}`, config),
   create: async (data) => {
+    apiMetrics.totalRequests++;
     const res = await api.post('/salespersons', data);
     return res.data;
   },
   update: async (id, data) => {
+    apiMetrics.totalRequests++;
     const res = await api.patch(`/salespersons/${id}`, data);
     return res.data;
   },
   delete: async (id) => {
+    apiMetrics.totalRequests++;
     const res = await api.delete(`/salespersons/${id}`);
     return res.data;
   },
   purge: async (id) => {
+    apiMetrics.totalRequests++;
     const res = await api.delete(`/salespersons/${id}?purge=true`);
     return res.data;
   },
-  getCustomerConversation: async (salespersonId, customerId) => {
-    const res = await api.get(`/salespersons/${salespersonId}/customers/${customerId}/conversation`);
-    return res.data;
-  },
+  getCustomerConversation: async (salespersonId, customerId, config = {}) =>
+    dedupGet(`/salespersons/${salespersonId}/customers/${customerId}/conversation`, config),
 };
 
 export const whatsappAPI = {
   connect: async (salespersonId) => {
+    apiMetrics.totalRequests++;
     const res = await api.post(`/whatsapp/connect/${salespersonId}`);
     return res.data;
   },
-  getStatus: async (salespersonId) => {
-    const res = await api.get(`/whatsapp/status/${salespersonId}`);
-    return res.data;
-  },
-  getSyncStatus: async (salespersonId) => {
-    const res = await api.get(`/whatsapp/sync-status/${salespersonId}`);
-    return res.data;
-  },
-  getQR: async (salespersonId) => {
-    const res = await api.get(`/whatsapp/qr/${salespersonId}`);
-    return res.data;
-  },
+  getStatus: async (salespersonId, config = {}) =>
+    dedupGet(`/whatsapp/status/${salespersonId}`, config),
+  getSyncStatus: async (salespersonId, config = {}) =>
+    dedupGet(`/whatsapp/sync-status/${salespersonId}`, config),
+  getQR: async (salespersonId, config = {}) =>
+    dedupGet(`/whatsapp/qr/${salespersonId}`, config),
   refreshQR: async (salespersonId) => {
+    apiMetrics.totalRequests++;
     const res = await api.post(`/whatsapp/refresh-qr/${salespersonId}`);
     return res.data;
   },
   disconnect: async (salespersonId) => {
+    apiMetrics.totalRequests++;
     const res = await api.post(`/whatsapp/disconnect/${salespersonId}`);
     return res.data;
   },
   getStreamTicket: async () => {
+    apiMetrics.totalRequests++;
     const res = await api.post('/whatsapp/live-stream/ticket');
     return res.data;
   },
@@ -140,14 +202,30 @@ export const whatsappAPI = {
     if (ticket) {
       return `${SSE_BASE_URL}/whatsapp/live-stream?ticket=${encodeURIComponent(ticket)}`;
     }
-    // Fallback if ticket not supplied
     return `${SSE_BASE_URL}/whatsapp/live-stream`;
   },
 };
 
 export const mediaAPI = {
   getTicket: async (mediaId) => {
+    if (!mediaId) return null;
+    const cached = mediaTicketCache.get(mediaId);
+    if (cached && cached.expiresAt > Date.now()) {
+      apiMetrics.mediaTicketCacheHits++;
+      return { success: true, mediaId, ticket: cached.ticket };
+    }
+    apiMetrics.totalRequests++;
     const res = await api.post(`/media/${mediaId}/ticket`);
+    if (res.data?.ticket) {
+      if (mediaTicketCache.size >= MAX_MEDIA_TICKET_CACHE) {
+        const oldestKey = mediaTicketCache.keys().next().value;
+        mediaTicketCache.delete(oldestKey);
+      }
+      mediaTicketCache.set(mediaId, {
+        ticket: res.data.ticket,
+        expiresAt: Date.now() + MEDIA_TICKET_TTL_MS,
+      });
+    }
     return res.data;
   },
   getUrl: (mediaId, ticket = null) => {
@@ -157,39 +235,30 @@ export const mediaAPI = {
     return `${API_BASE_URL}/media/${mediaId}`;
   },
   download: async (mediaId) => {
+    apiMetrics.totalRequests++;
     const res = await api.get(`/media/${mediaId}`, { responseType: 'blob' });
     return res.data;
   },
 };
 
 export const healthAPI = {
-  check: async () => {
-    const res = await api.get('/health');
-    return res.data;
-  },
+  check: async (config = {}) => dedupGet('/health', config),
+  live: async (config = {}) => dedupGet('/health/live', config),
+  ready: async (config = {}) => dedupGet('/health/ready', config),
 };
 
 export const customersAPI = {
-  getBySalesperson: async (salespersonId, params = {}) => {
-    const res = await api.get(`/salespersons/${salespersonId}/customers`, { params });
-    return res.data;
-  },
-  getById: async (customerId) => {
-    const res = await api.get(`/customers/${customerId}`);
-    return res.data;
-  },
-  getConversations: async (customerId) => {
-    const res = await api.get(`/customers/${customerId}/conversations`);
-    return res.data;
-  },
+  getBySalesperson: async (salespersonId, params = {}, config = {}) =>
+    dedupGet(`/salespersons/${salespersonId}/customers`, { params, ...config }),
+  getById: async (customerId, config = {}) =>
+    dedupGet(`/customers/${customerId}`, config),
+  getConversations: async (customerId, config = {}) =>
+    dedupGet(`/customers/${customerId}/conversations`, config),
 };
 
 export const conversationsAPI = {
-  getMessages: async (conversationId, params = {}) => {
-    const res = await api.get(`/conversations/${conversationId}/messages`, { params });
-    return res.data;
-  },
+  getMessages: async (conversationId, params = {}, config = {}) =>
+    dedupGet(`/conversations/${conversationId}/messages`, { params, ...config }),
 };
 
 export default api;
-

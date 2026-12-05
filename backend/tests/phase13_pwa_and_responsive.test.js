@@ -159,7 +159,9 @@ if (fs.existsSync(convPagePath)) {
   assert('Provides separate customer details drawer/modal on mobile', code.includes('mobileDetailsOpen') && code.includes('setMobileDetailsOpen(true)'));
   assert('Preserves 3-column desktop layout with lg:flex', code.includes('lg:flex-row') && code.includes('hidden lg:flex'));
   assert('Maintains touch-friendly targets of at least 44px', code.includes('min-h-[44px]'));
-  assert('Handles background resume with visibilitychange', code.includes('visibilitychange'));
+  const sseMgrPath = path.join(frontendSrc, 'services', 'sseManager.js');
+  const sseMgrCode = fs.existsSync(sseMgrPath) ? fs.readFileSync(sseMgrPath, 'utf8') : '';
+  assert('Handles background resume with visibilitychange', code.includes('visibilitychange') || (sseMgrCode.includes('visibilitychange') && code.includes('reconcile_needed')));
   assert('Maintains upward pagination for older messages', code.includes('handleLoadOlder'));
   assert('Strictly enforces read-only mode without message compose inputs', !code.includes('<textarea') && code.includes('Read-Only'));
 }

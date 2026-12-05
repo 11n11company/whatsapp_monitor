@@ -1,11 +1,34 @@
 const EventEmitter = require('events');
 const path = require('path');
+const baileys = require('@whiskeysockets/baileys');
+const config = require('../../config/env');
+const db = require('../../config/db');
 const CustomerModel = require('../../models/customerModel');
 const ConversationModel = require('../../models/conversationModel');
 const MessageModel = require('../../models/messageModel');
 const MediaModel = require('../../models/mediaModel');
+const MediaDownloadJobModel = require('../../models/mediaDownloadJobModel');
+const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaService = require('../media/mediaService');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
+const perfLogger = require('../../utils/perfLogger');
+const { historySyncQueue } = require('./HistorySyncQueue');
+const { mediaDownloadQueue } = require('./MediaDownloadQueue');
+const { durableSyncCoordinator } = require('./DurableSyncCoordinator');
+
+const HistorySyncType = baileys?.proto?.HistorySync?.HistorySyncType || {};
+
+let activeHistoryQueueDepth = 0;
+
+function getPoolMetrics() {
+  const pool = db?.pool;
+  if (!pool) return { poolTotal: null, poolIdle: null, poolWaiting: null, poolActive: null };
+  const total = typeof pool.totalCount === 'number' ? pool.totalCount : null;
+  const idle = typeof pool.idleCount === 'number' ? pool.idleCount : null;
+  const waiting = typeof pool.waitingCount === 'number' ? pool.waitingCount : null;
+  const active = total !== null && idle !== null ? Math.max(0, total - idle) : null;
+  return { poolTotal: total, poolIdle: idle, poolWaiting: waiting, poolActive: active };
+}
 
 /**
  * Global event emitter for WhatsApp real-time events
@@ -17,51 +40,278 @@ const messageEvents = new WhatsAppMessageEventEmitter();
 const recentlyProcessedKeys = new Set();
 const MAX_DEDUP_CACHE = 5000;
 
+// Bounded session-scoped identity & sync progress cache per salesperson
+const sessionStateCache = new Map();
+const MAX_SESSION_IDENTITY_ENTRIES = 5000;
+const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MIN_VALID_WA_TIMESTAMP_MS = 946684800000; // 2000-01-01T00:00:00.000Z
+
 /**
- * Historical message synchronization window in days (default: 3 days)
+ * Configured historical synchronization window in hours (default: 72 hours)
  */
-function getHistorySyncDays() {
-  const envVal = parseInt(process.env.HISTORY_SYNC_DAYS, 10);
-  if (!isNaN(envVal) && envVal > 0) return envVal;
-  return 3;
+function getHistorySyncHours() {
+  const envHours = process.env.WA_HISTORY_SYNC_HOURS;
+  if (envHours !== undefined && envHours !== '') {
+    const parsed = parseInt(envHours, 10);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 8760) return parsed;
+  }
+  const envDays = process.env.HISTORY_SYNC_DAYS;
+  if (envDays !== undefined && envDays !== '') {
+    const parsedDays = parseInt(envDays, 10);
+    if (Number.isFinite(parsedDays) && parsedDays > 0 && parsedDays <= 365) return parsedDays * 24;
+  }
+  return config.historySync?.hours || 72;
 }
 
 /**
- * Safely extracts a Unix timestamp in milliseconds from various WhatsApp/Baileys formats:
- * - Number in seconds (10 digits, e.g. 1732185600) -> converts to ms
- * - Number in milliseconds (13 digits, e.g. 1732185600000) -> keeps as ms
- * - Protobuf Long instance with .toNumber()
- * - Plain JSON Long object { low, high, unsigned }
- * - String timestamp
- * Falls back to Date.now() if invalid or missing
- * @param {number|Object|string|null} rawTs
- * @returns {number} Timestamp in milliseconds
+ * Configured historical bulk batch size (default: 100; validated 1..500)
  */
-function extractTimestampMs(rawTs) {
-  if (!rawTs) return Date.now();
-  let val = rawTs;
-  if (typeof val === 'object' && val !== null) {
-    if (typeof val.toNumber === 'function') {
-      val = val.toNumber();
-    } else if (typeof val.low === 'number') {
-      val = val.high ? (val.high * 4294967296 + (val.low >>> 0)) : val.low;
-    } else {
-      val = Number(val);
+function getHistoryBatchSize() {
+  const envBatch = process.env.WA_HISTORY_BATCH_SIZE;
+  if (envBatch !== undefined && envBatch !== '') {
+    const parsed = parseInt(envBatch, 10);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 500) return parsed;
+  }
+  return config.historySync?.batchSize || 100;
+}
+
+function classifySqlOperation(sqlText = '') {
+  const s = String(sqlText).toLowerCase().replace(/\s+/g, ' ').trim();
+  if (s === 'begin' || s === 'commit' || s === 'rollback') return 'transactionControlQueries';
+  if (s.includes('from customers') || s.includes('from lid_mappings')) return 'customerLookupQueries';
+  if (s.includes('insert into customers') || s.includes('update customers') || s.includes('insert into lid_mappings')) {
+    return 'customerUpsertQueries';
+  }
+  if (s.includes('insert into conversations')) return 'conversationUpsertQueries';
+  if (s.includes('update conversations') && s.includes('last_message_at')) return 'conversationPreviewUpdateQueries';
+  if (s.includes('from media_attachments') || s.includes('insert into media_attachments')) return 'mediaMetadataQueries';
+  if (s.includes('from messages') || s.includes('insert into messages')) return 'messageInsertQueries';
+  return 'otherQueries';
+}
+
+function buildMediaDescriptor(rawMsg, messageId) {
+  const messageContent = rawMsg?.message;
+  if (!messageContent) return null;
+
+  let mediaPayload = null;
+  let ext = '';
+  let defaultName = '';
+
+  if (messageContent.imageMessage) {
+    mediaPayload = messageContent.imageMessage;
+    ext = '.jpg';
+    defaultName = `image_${messageId}.jpg`;
+  } else if (messageContent.documentMessage) {
+    mediaPayload = messageContent.documentMessage;
+    ext = path.extname(mediaPayload.fileName || '') || '.pdf';
+    defaultName = mediaPayload.fileName || `document_${messageId}${ext}`;
+  } else if (messageContent.audioMessage) {
+    mediaPayload = messageContent.audioMessage;
+    ext = mediaPayload.ptt ? '.ogg' : '.mp3';
+    defaultName = `audio_${messageId}${ext}`;
+  } else if (messageContent.videoMessage) {
+    mediaPayload = messageContent.videoMessage;
+    ext = '.mp4';
+    defaultName = `video_${messageId}.mp4`;
+  }
+
+  if (!mediaPayload) return null;
+
+  return {
+    fileName: mediaPayload.fileName || defaultName,
+    filePath: `pending_${messageId}${ext}`,
+    mimeType: mediaPayload.mimetype || 'application/octet-stream',
+    fileSizeBytes: Number(mediaPayload.fileLength || 0),
+    checksum: mediaPayload.fileSha256 ? Buffer.from(mediaPayload.fileSha256).toString('hex').slice(0, 64) : null,
+    canDownloadRealMedia: Boolean(mediaPayload.mediaKey && (mediaPayload.url || mediaPayload.directPath)),
+  };
+}
+
+/**
+ * Configured historical synchronization mode ('recent' or 'compatibility')
+ */
+function getHistorySyncMode() {
+  const raw = (process.env.WA_HISTORY_SYNC_MODE || config.historySync?.mode || 'recent').trim().toLowerCase();
+  return raw === 'compatibility' ? 'compatibility' : 'recent';
+}
+
+/**
+ * Strictly parses WhatsApp/Baileys timestamps into Unix milliseconds.
+ * Never defaults missing/corrupt/unreasonable future historical timestamps to Date.now().
+ * Supports: number (sec/ms), numeric strings, bigint, Protobuf Long (.toNumber or {low, high}),
+ * Protobuf Timestamp ({ seconds, nanos }), and Date instances.
+ *
+ * @param {*} rawTs
+ * @param {Object} [options]
+ * @param {number} [options.nowMs=Date.now()]
+ * @param {number} [options.maxFutureSkewMs=300000]
+ * @returns {number|null} Valid Unix milliseconds or null if missing/invalid
+ */
+function parseHistoricalTimestampMs(rawTs, options = {}) {
+  if (rawTs === null || rawTs === undefined || rawTs === '' || typeof rawTs === 'boolean') {
+    return null;
+  }
+
+  const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+  const maxFutureSkewMs =
+    typeof options.maxFutureSkewMs === 'number'
+      ? options.maxFutureSkewMs
+      : (config.historySync?.maxFutureSkewMs ?? 5 * 60 * 1000);
+
+  let val = NaN;
+  let alreadyMs = false;
+
+  if (typeof rawTs === 'bigint') {
+    val = Number(rawTs);
+  } else if (rawTs instanceof Date) {
+    val = rawTs.getTime();
+    alreadyMs = true;
+  } else if (typeof rawTs === 'number') {
+    val = rawTs;
+  } else if (typeof rawTs === 'string') {
+    const trimmed = rawTs.trim();
+    if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      return null;
     }
-  } else if (typeof val === 'string') {
-    val = Number(val);
+    val = Number(trimmed);
+  } else if (typeof rawTs === 'object') {
+    if (typeof rawTs.toNumber === 'function') {
+      val = rawTs.toNumber();
+    } else if (typeof rawTs.low === 'number') {
+      const high = typeof rawTs.high === 'number' ? rawTs.high : 0;
+      // Reject negative signed Longs (e.g. high < 0 when unsigned === false)
+      if (rawTs.unsigned === false && high < 0) {
+        return null;
+      }
+      val = (high >>> 0) * 4294967296 + (rawTs.low >>> 0);
+    } else if (rawTs.seconds !== undefined) {
+      const sec = parseHistoricalTimestampMs(rawTs.seconds, { nowMs: Number.MAX_SAFE_INTEGER, maxFutureSkewMs: 0 });
+      if (sec === null) return null;
+      const nanos = Number(rawTs.nanos || 0);
+      if (!Number.isFinite(nanos) || nanos < 0) return null;
+      val = sec + Math.floor(nanos / 1e6);
+      alreadyMs = true;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 
-  if (isNaN(val) || val <= 0) {
-    return Date.now();
+  if (!Number.isFinite(val) || val <= 0) {
+    return null;
   }
 
-  // If timestamp is in seconds (< 100,000,000,000), convert to milliseconds
-  if (val < 100000000000) {
+  // Convert Unix seconds (< 100 billion) to milliseconds
+  if (!alreadyMs && val < 100000000000) {
     val = val * 1000;
   }
 
-  return val;
+  if (!Number.isFinite(val) || val < MIN_VALID_WA_TIMESTAMP_MS) {
+    return null;
+  }
+
+  if (val > nowMs + maxFutureSkewMs) {
+    return null;
+  }
+
+  return Math.trunc(val);
+}
+
+/**
+ * Live-compatible timestamp extraction: parses valid formats cleanly and falls back
+ * to Date.now() ONLY for live messages when timestamp is absent/unparseable.
+ */
+function extractTimestampMs(rawTs, options = {}) {
+  const parsed = parseHistoricalTimestampMs(rawTs, {
+    ...options,
+    maxFutureSkewMs: options.maxFutureSkewMs ?? 365 * 24 * 60 * 60 * 1000,
+  });
+  return parsed !== null ? parsed : Date.now();
+}
+
+function getSessionState(salespersonId) {
+  const now = Date.now();
+  // Prune expired cache entries opportunistically
+  for (const [key, entry] of sessionStateCache.entries()) {
+    if (now - entry.updatedAt > SESSION_CACHE_TTL_MS) {
+      sessionStateCache.delete(key);
+    }
+  }
+
+  let state = sessionStateCache.get(salespersonId);
+  if (!state) {
+    state = {
+      contactsByJid: new Map(),
+      chatsByJid: new Map(),
+      lidToPn: new Map(),
+      pnToLid: new Map(),
+      eligibleJids: new Set(),
+      eligiblePhones: new Set(),
+      protocolStatus: {
+        initialBootstrapComplete: false,
+        recentSyncComplete: false,
+        recentSyncPaused: false,
+      },
+      cumulative: createEmptyCumulativeStats(),
+      updatedAt: now,
+    };
+    sessionStateCache.set(salespersonId, state);
+  }
+  state.updatedAt = now;
+  return state;
+}
+
+function createEmptyCumulativeStats() {
+  return {
+    messagesReceived: 0,
+    messagesWithinWindow: 0,
+    durableStagedMessages: 0,
+    messagesSaved: 0,
+    messagesSkippedDuplicate: 0,
+    messagesOutsideWindow: 0,
+    messagesInvalidTimestamp: 0,
+    unsupportedMessagesSkipped: 0,
+    messagesProcessed: 0,
+    failedRows: 0,
+    rejectedUnstagedMessages: 0,
+    recoveredJobs: 0,
+    customersDiscovered: 0,
+    mediaOperationsAvoided: 0,
+    startDate: null,
+    endDate: null,
+    lastSyncAt: null,
+  };
+}
+
+function boundedMapSet(map, key, value, maxSize = MAX_SESSION_IDENTITY_ENTRIES) {
+  if (!key) return;
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function boundedSetAdd(set, value, maxSize = MAX_SESSION_IDENTITY_ENTRIES) {
+  if (!value) return;
+  if (!set.has(value) && set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function hasMediaPayload(msg) {
+  const mc = msg?.message;
+  if (!mc) return false;
+  return Boolean(
+    mc.imageMessage ||
+    mc.videoMessage ||
+    mc.audioMessage ||
+    mc.documentMessage ||
+    mc.stickerMessage
+  );
 }
 
 // In-memory cache of known group subjects to avoid spamming socket.groupMetadata
@@ -113,91 +363,127 @@ class MessageHandler {
     const { salespersonName, salespersonId, socket } = context;
     const isLive = upsertPayload.type === 'notify';
     const results = [];
+    const upsertStartAt = Date.now();
+    const endLivePriority = historySyncQueue.liveCoordinator.beginLiveOperation();
 
     console.log(
       `[WhatsApp Event][${salespersonName}] Processing messages.upsert: ${upsertPayload.messages.length} messages (type: ${upsertPayload.type || 'append'}, isLive: ${isLive})`
     );
 
-    for (const msg of upsertPayload.messages) {
-      if (!msg || !msg.key) continue;
+    try {
+      for (const msg of upsertPayload.messages) {
+        if (!msg || !msg.key) continue;
 
-      // 1. Ignore broadcast status updates
-      const remoteJid = msg.key.remoteJid || '';
-      if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
-        continue;
-      }
-
-      // 2. Ignore protocol events (key exchange, revoke markers, history sync notifications)
-      if (msg.message?.protocolMessage || msg.messageStubType) {
-        continue;
-      }
-
-      // 3. History age filtering (ONLY for background sync/append, NEVER for live notify messages)
-      if (!isLive) {
-        const syncDays = getHistorySyncDays();
-        const syncWindowMs = syncDays * 24 * 60 * 60 * 1000;
-        const msgTime = extractTimestampMs(msg.messageTimestamp);
-        const now = Date.now();
-        const refTime = Math.max(now, msgTime);
-        if (msgTime < refTime - syncWindowMs) {
+        // 1. Ignore broadcast status updates
+        const remoteJid = msg.key.remoteJid || '';
+        if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
           continue;
         }
-      }
 
-      const normalized = this.normalizeMessage(context, msg);
-      if (normalized) {
-        const dedupKey = `${salespersonId}:${normalized.messageId}`;
-        if (recentlyProcessedKeys.has(dedupKey) && !isLive) {
+        // 2. Ignore protocol events (key exchange, revoke markers, history sync notifications)
+        if (msg.message?.protocolMessage || msg.messageStubType) {
           continue;
         }
-        trackProcessedKey(dedupKey);
 
-        console.log(
-          `[Message Pipeline][${normalized.messageId}] Direction: ${normalized.direction.toUpperCase()} | Rep: ${salespersonName} | Chat: ${normalized.remoteJid} | isGroup: ${normalized.isGroup} | Type: ${normalized.messageType}`
-        );
+        // 3. History age filtering (ONLY for background sync/append, NEVER for live notify messages)
+        if (!isLive) {
+          const refNowMs = typeof upsertPayload.referenceNowMs === 'number' ? upsertPayload.referenceNowMs : Date.now();
+          const syncWindowMs = getHistorySyncHours() * 60 * 60 * 1000;
+          const msgTime = parseHistoricalTimestampMs(msg.messageTimestamp, { nowMs: refNowMs });
+          if (msgTime === null || msgTime < refNowMs - syncWindowMs) {
+            continue;
+          }
+        }
 
-        // Immediate event bus emission for raw message observation
-        messageEvents.emit('message', normalized);
+        const normalized = this.normalizeMessage(context, msg);
+        if (normalized) {
+          const dedupKey = `${salespersonId}:${normalized.messageId}`;
+          if (recentlyProcessedKeys.has(dedupKey) && !isLive) {
+            continue;
+          }
+          trackProcessedKey(dedupKey);
 
-        // Persist message with retry resilience against transient database hiccups
-        try {
-          const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
-          if (persisted) {
-            results.push(persisted);
+          console.log(
+            `[Message Pipeline][${normalized.messageId}] Direction: ${normalized.direction.toUpperCase()} | Rep: ${salespersonName} | Chat: ${normalized.remoteJid} | isGroup: ${normalized.isGroup} | Type: ${normalized.messageType}`
+          );
 
-            // Broadcast to SSE stream only when persisted
-            if (persisted.message) {
-              const ssePayload = {
-                type: 'new_message',
-                salespersonId,
-                customerId: persisted.customer?.id,
-                conversationId: persisted.conversation?.id,
-                messageId: persisted.message.id,
-                whatsappMessageId: persisted.message.whatsapp_message_id,
-                direction: persisted.message.direction,
-                isGroup: normalized.isGroup,
-                timestamp: persisted.message.message_timestamp,
-                data: {
+          // Immediate event bus emission for raw message observation
+          messageEvents.emit('message', normalized);
+
+          // Persist message with retry resilience against transient database hiccups
+          try {
+            const msgPersistStartAt = Date.now();
+            const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
+            if (persisted) {
+              results.push(persisted);
+
+              // Broadcast to SSE stream only after DB commit
+              if (persisted.message) {
+                const ssePayload = {
+                  type: 'new_message',
+                  isHistorical: !isLive,
+                  salespersonId,
+                  customerId: persisted.customer?.id,
+                  conversationId: persisted.conversation?.id,
+                  messageId: persisted.message.id,
+                  whatsappMessageId: persisted.message.whatsapp_message_id,
+                  direction: persisted.message.direction,
+                  isGroup: normalized.isGroup,
+                  timestamp: persisted.message.message_timestamp,
+                  data: {
+                    customer: persisted.customer,
+                    conversation: persisted.conversation,
+                    message: persisted.message,
+                  },
+                  // Backward-compatibility references
                   customer: persisted.customer,
                   conversation: persisted.conversation,
                   message: persisted.message,
-                },
-                // Backward-compatibility references
-                customer: persisted.customer,
-                conversation: persisted.conversation,
-                message: persisted.message,
-              };
+                };
 
-              console.log(
-                `[SSE Broadcast] Emitting 'new_message' for rep: ${salespersonId} | Conv: ${persisted.conversation?.id} | MsgId: ${persisted.message.id}`
-              );
-              messageEvents.emit('message:persisted', ssePayload);
+                console.log(
+                  `[SSE Broadcast] Emitting 'new_message' for rep: ${salespersonId} | Conv: ${persisted.conversation?.id} | MsgId: ${persisted.message.id}`
+                );
+                messageEvents.emit('message:persisted', ssePayload);
+
+                // Schedule media download AFTER commit & SSE emit with priority over historical media
+                if (persisted.pendingMediaDownload && socket) {
+                  this._ensureQueuesConfigured();
+                  mediaDownloadQueue.enqueue({
+                    priority: isLive ? 'live' : 'history',
+                    salespersonId,
+                    conversationId: persisted.conversation?.id,
+                    messageId: persisted.message.id,
+                    whatsappMessageId: persisted.message.whatsapp_message_id,
+                    mediaId: persisted.pendingMediaDownload.mediaId,
+                    rawMsg: persisted.pendingMediaDownload.rawMsg,
+                    socket,
+                    fileName: persisted.pendingMediaDownload.fileName,
+                    mimeType: persisted.pendingMediaDownload.mimeType,
+                    socketGeneration: context.socketGeneration ?? null,
+                    isSocketCurrent: context.isSocketCurrent || null,
+                  });
+                }
+
+                if (isLive) {
+                  perfLogger.logPerf('wa.live.completed', {
+                    salespersonId,
+                    messageId: persisted.message.id,
+                    waitMs: msgPersistStartAt - upsertStartAt,
+                    persistDurationMs: Date.now() - msgPersistStartAt,
+                    totalDurationMs: Date.now() - upsertStartAt,
+                    ...getPoolMetrics(),
+                  });
+                }
+              }
             }
+          } catch (dbErr) {
+            console.error(`[MessageHandler] Database error persisting msg ${normalized.messageId}:`, dbErr.message);
           }
-        } catch (dbErr) {
-          console.error(`[MessageHandler] Database error persisting msg ${normalized.messageId}:`, dbErr.message);
         }
       }
+    } finally {
+      endLivePriority();
     }
 
     return results;
@@ -281,7 +567,9 @@ class MessageHandler {
       }
     }
 
-    const timestampMs = extractTimestampMs(msg.messageTimestamp);
+    const timestampMs = context._isHistoricalBatch
+      ? (parseHistoricalTimestampMs(msg.messageTimestamp, { nowMs: context._referenceNowMs }) ?? extractTimestampMs(msg.messageTimestamp))
+      : extractTimestampMs(msg.messageTimestamp);
     const timestamp = new Date(timestampMs).toISOString();
 
     return {
@@ -370,36 +658,48 @@ class MessageHandler {
     let lidJid = isLid ? remoteJid : null;
     let resolvedPhone = customerPhone;
 
-    // LID to phone resolution
+    const cachedSession = getSessionState(salespersonId);
+
+    // LID to phone resolution (check in-memory cache first before DB lookup)
     if (isLid && !resolvedPhone) {
-      const mappedPhoneJid = await CustomerModel.findPhoneJidByLid(salespersonId, remoteJid);
-      if (mappedPhoneJid) {
-        resolvedPhone = extractCleanPhone(mappedPhoneJid);
+      const cachedPn = cachedSession.lidToPn.get(remoteJid);
+      if (cachedPn) {
+        resolvedPhone = extractCleanPhone(cachedPn);
+      } else {
+        context._dbOpCounter?.inc();
+        const mappedPhoneJid = await CustomerModel.findPhoneJidByLid(salespersonId, remoteJid);
+        if (mappedPhoneJid) {
+          boundedMapSet(cachedSession.lidToPn, remoteJid, mappedPhoneJid);
+          resolvedPhone = extractCleanPhone(mappedPhoneJid);
+        }
       }
     }
 
     if (isGroup) {
-      // Group Handling: retrieve cached or query groupMetadata
-      const cachedSubject = groupSubjectCache.get(remoteJid);
+      // Group Handling: check session cache / groupSubjectCache before hitting socket.groupMetadata
+      const cachedChat = cachedSession.chatsByJid.get(remoteJid) || context._resolvedChats?.get(remoteJid);
+      const cachedSubject = groupSubjectCache.get(remoteJid) || cachedChat?.groupSubject;
       if (cachedSubject) {
         groupSubject = cachedSubject;
         displayName = cachedSubject;
-      } else if (socket && typeof socket.groupMetadata === 'function') {
-        // Query Baileys groupMetadata asynchronously
+      } else if (isLive && socket && typeof socket.groupMetadata === 'function') {
+        // Query Baileys groupMetadata asynchronously for live messages missing subject
         this.fetchAndStoreGroupMetadata(socket, salespersonId, remoteJid).catch(() => {});
       }
     } else {
-      // Individual Handling: use pushName from incoming message if available
-      if (!isFromMe && (normalized.pushName || rawMsg?.pushName)) {
-        displayName = CustomerModel.sanitizeDisplayName(
-          normalized.pushName || rawMsg?.pushName,
-          resolvedPhone,
-          remoteJid
-        );
+      // Individual Handling: prefer message pushName, fallback to cached contact hint (never overwriting real DB names with JID/phone)
+      const hint = cachedSession.contactsByJid.get(remoteJid) || context._resolvedContacts?.get(remoteJid);
+      const candidateName = !isFromMe && (normalized.pushName || rawMsg?.pushName)
+        ? (normalized.pushName || rawMsg?.pushName)
+        : (hint?.displayName || null);
+
+      if (candidateName) {
+        displayName = CustomerModel.sanitizeDisplayName(candidateName, resolvedPhone, remoteJid);
       }
     }
 
     // 1. Identify or create customer record
+    context._dbOpCounter?.inc();
     const customer = await CustomerModel.upsert({
       salespersonId,
       whatsappId: remoteJid,
@@ -416,14 +716,16 @@ class MessageHandler {
     }
 
     // 2. Find or create conversation for (salesperson, customer)
+    context._dbOpCounter?.inc();
     const conversation = await ConversationModel.findOrCreate(salespersonId, customer.id);
     if (!conversation) {
       console.error(`[MessageHandler] Failed to find or create conversation for customer ${customer.id}`);
       return null;
     }
 
-    // 3. Process media attachment metadata if present
+    // 3. Process media attachment metadata if present (never inline download on critical live path)
     let mediaId = null;
+    let pendingMediaDownload = null;
     const messageContent = rawMsg?.message;
     if (messageContent) {
       let mediaPayload = null;
@@ -453,48 +755,31 @@ class MessageHandler {
           const mimeType = mediaPayload.mimetype || 'application/octet-stream';
           const fileSizeBytes = Number(mediaPayload.fileLength || 0);
           const fileName = mediaPayload.fileName || defaultName;
-
-          let mediaRecord = null;
-          // Attempt real Baileys encrypted media download when an active socket and mediaKey are present
           const canDownloadRealMedia = Boolean(
             socket &&
             mediaPayload.mediaKey &&
             (mediaPayload.url || mediaPayload.directPath)
           );
 
-          if (canDownloadRealMedia && isLive) {
-            const buffer = await MediaService.downloadBaileysMedia(rawMsg, socket);
-            if (Buffer.isBuffer(buffer) && buffer.length > 0) {
-              mediaRecord = await MediaService.savePrivateMedia(buffer, fileName, mimeType);
-            }
-          }
-
-          if (!mediaRecord) {
-            mediaRecord = await MediaModel.create({
-              fileName,
-              filePath: `pending_${messageId}${ext}`,
-              mimeType,
-              fileSizeBytes,
-            });
-
-            // For historical syncs, download media asynchronously in the background so batches stay fast
-            if (canDownloadRealMedia && !isLive && mediaRecord?.id) {
-              const targetMediaId = mediaRecord.id;
-              setImmediate(async () => {
-                try {
-                  const buffer = await MediaService.downloadBaileysMedia(rawMsg, socket);
-                  if (Buffer.isBuffer(buffer) && buffer.length > 0) {
-                    await MediaService.saveBufferForExistingRecord(targetMediaId, buffer, fileName, mimeType);
-                  }
-                } catch {
-                  // Expired or unavailable historical media safely retains metadata
-                }
-              });
-            }
-          }
+          context._dbOpCounter?.inc();
+          const mediaRecord = await MediaModel.create({
+            fileName,
+            filePath: `pending_${messageId}${ext}`,
+            mimeType,
+            fileSizeBytes,
+          });
 
           if (mediaRecord) {
             mediaId = mediaRecord.id;
+            if (canDownloadRealMedia && mediaRecord.id) {
+              pendingMediaDownload = {
+                mediaId: mediaRecord.id,
+                rawMsg,
+                fileName,
+                mimeType,
+                isLive: Boolean(isLive),
+              };
+            }
           }
         } catch (mediaErr) {
           console.warn('[MessageHandler] Media metadata registration notice:', mediaErr.message);
@@ -504,6 +789,7 @@ class MessageHandler {
 
     // 4. Store message (idempotent insert with ON CONFLICT DO NOTHING)
     const direction = isFromMe ? 'outgoing' : 'incoming';
+    context._dbOpCounter?.inc();
     const messageRecord = await MessageModel.create({
       conversationId: conversation.id,
       salespersonId,
@@ -518,18 +804,39 @@ class MessageHandler {
       messageTimestamp: timestamp,
     });
 
-    // 5. Update conversation's latest message preview and timestamp
+    // 5. Update conversation's latest message preview and timestamp (only if message actually inserted or preview is newer)
     const preview = text && text.trim() ? text.trim().substring(0, 150) : `[${messageType}]`;
+    context._dbOpCounter?.inc();
     await ConversationModel.updateLastMessage(conversation.id, {
       lastMessageAt: timestamp,
       lastMessagePreview: preview,
     });
 
+    if (pendingMediaDownload && db.getStatus().connected) {
+      await MediaDownloadJobModel.upsertJobsBatch([
+        {
+          mediaId: pendingMediaDownload.mediaId,
+          salespersonId,
+          conversationId: conversation.id,
+          messageId: messageRecord?.id || null,
+          whatsappMessageId: messageId,
+          accountEpoch: Number(context.accountEpoch || 1),
+          pairedJid: context.pairedJid || null,
+          priority: isLive ? 'live' : 'history',
+          fileName: pendingMediaDownload.fileName,
+          mimeType: pendingMediaDownload.mimeType,
+          rawMsg: pendingMediaDownload.rawMsg,
+        },
+      ]).catch((err) => {
+        console.warn('[MessageHandler] Durable media stage notice:', err.message);
+      });
+    }
+
     console.log(
       `[DB Persist][${messageId}] Persisted message -> Conv: ${conversation.id} | Customer: ${customer.id} | Dir: ${direction}`
     );
 
-    return { customer, conversation, message: messageRecord };
+    return { customer, conversation, message: messageRecord, pendingMediaDownload };
   }
 
   /**
@@ -565,338 +872,1739 @@ class MessageHandler {
   }
 
   /**
-   * Process Baileys 'messaging-history.set' event
-   * Automatically synchronizes existing contacts, chats, and recent message history upon pairing.
-   * Runs as a detached background job (Workflow B) to never block live message ingestion.
-   * @param {Object} context
-   * @param {Object} historyData
+   * Ensures HistorySyncQueue and MediaDownloadQueue handlers are registered.
    */
-  static handleMessagingHistory(context, historyData) {
-    const { salespersonId, salespersonName } = context;
-    console.log(
-      `[WhatsApp Event][${salespersonName}] Enqueuing background history synchronization (Workflow B)...`
-    );
+  static _ensureQueuesConfigured() {
+    if (this._queuesConfigured) return;
+    this._queuesConfigured = true;
 
-    // Detached background execution to ensure socket and live message event loops are never blocked
-    setImmediate(async () => {
-      try {
-        await this.processBackgroundHistorySync(context, historyData);
-      } catch (err) {
-        console.error(`[MessageHandler][${salespersonName}] Background sync failed:`, err.message);
-        await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Synchronization failed', {
-          error: err.message,
+    historySyncQueue.setHandlers({
+      compactPayload: (ctx, rawHistory, opts) => this._compactHistoryPayload(ctx, rawHistory, opts),
+      processChunk: (ctx, compacted, opts) => this._executeCompactedHistorySync(ctx, compacted, opts),
+      onOverflow: async (ctx, overflowInfo) => {
+        const repId = ctx?.salespersonId;
+        if (!repId) return;
+        if (typeof ctx.isSocketCurrent === 'function' && !ctx.isSocketCurrent()) return;
+        const state = getSessionState(repId);
+        state.cumulative.overflowed = true;
+        state.cumulative.droppedChunks = overflowInfo.droppedChunks ?? state.cumulative.droppedChunks ?? 0;
+        state.cumulative.droppedMessages = overflowInfo.droppedMessages ?? state.cumulative.droppedMessages ?? 0;
+
+        const partialProgress = {
+          ...state.cumulative,
+          overflow: true,
+          historyCoverage: 'partial',
+          historySyncCompleted: false,
+          status: 'Synchronization partially completed',
+          error: `History queue capacity limit reached (${overflowInfo.droppedMessages} recent message(s) omitted)`,
           lastSyncAt: new Date().toISOString(),
-        });
+        };
+        await WhatsAppSessionModel.updateSyncStatus(repId, 'Synchronization partially completed', partialProgress).catch(() => {});
         messageEvents.emit('sync:progress', {
           type: 'sync_progress',
-          salespersonId,
-          status: 'Synchronization failed',
-          progress: { error: err.message, lastSyncAt: new Date().toISOString() },
+          salespersonId: repId,
+          status: 'Synchronization partially completed',
+          historySyncCompleted: false,
+          historyCoverage: 'partial',
+          progress: partialProgress,
           timestamp: new Date().toISOString(),
         });
-      }
+      },
+      onFailure: async (ctx, err) => {
+        const repId = ctx?.salespersonId;
+        if (!repId) return;
+        if (typeof ctx.isSocketCurrent === 'function' && !ctx.isSocketCurrent()) return;
+        const failProgress = {
+          error: err?.message || 'Background sync failure',
+          historyCoverage: 'partial',
+          historySyncCompleted: false,
+          lastSyncAt: new Date().toISOString(),
+        };
+        await WhatsAppSessionModel.updateSyncStatus(repId, 'Synchronization failed', failProgress).catch(() => {});
+        messageEvents.emit('sync:progress', {
+          type: 'sync_progress',
+          salespersonId: repId,
+          status: 'Synchronization failed',
+          historySyncCompleted: false,
+          historyCoverage: 'partial',
+          progress: failProgress,
+          timestamp: new Date().toISOString(),
+        });
+      },
+    });
+
+    mediaDownloadQueue.setHandlers({
+      downloadAndSave: async (job) => {
+        if (!job.socket) {
+          return { savedRecord: null, reason: 'no_active_socket', nonRetryable: true };
+        }
+        if (db.getStatus().connected && job.mediaId) {
+          await MediaDownloadJobModel.claimJobByMediaId(
+            job.mediaId,
+            durableSyncCoordinator.getInstanceId(),
+            config.queues?.durableJobLeaseMs ?? 60000
+          ).catch(() => null);
+        }
+        const dlRes = await MediaService.downloadBaileysMediaDetailed(job.rawMsg, job.socket);
+        const buffer = dlRes?.buffer;
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          const isExpired = Boolean(dlRes?.expired || /403|404|410|gone|expired|empty media/i.test(dlRes?.error || ''));
+          return {
+            savedRecord: null,
+            reason: dlRes?.error || 'empty_or_unavailable_buffer',
+            expired: isExpired,
+            nonRetryable: isExpired,
+          };
+        }
+        const savedRecord = await MediaService.saveBufferForExistingRecord(
+          job.mediaId,
+          buffer,
+          job.fileName,
+          job.mimeType
+        );
+        if (!savedRecord) {
+          return { savedRecord: null, reason: 'validation_or_size_rejected', nonRetryable: true };
+        }
+        return { savedRecord };
+      },
+      onReady: async (job, savedRecord) => {
+        if (db.getStatus().connected && job.mediaId) {
+          await MediaDownloadJobModel.markCompletedByMediaId(
+            job.mediaId,
+            durableSyncCoordinator.getInstanceId()
+          ).catch(() => {});
+        }
+        messageEvents.emit('media:updated', {
+          type: 'media_ready',
+          salespersonId: job.salespersonId,
+          conversationId: job.conversationId,
+          messageId: job.messageId,
+          whatsappMessageId: job.whatsappMessageId,
+          mediaId: job.mediaId,
+          priority: job.priority,
+          data: { media: savedRecord },
+          media: savedRecord,
+          timestamp: new Date().toISOString(),
+        });
+      },
+      onFailed: async (job, err) => {
+        const msg = err?.message || 'Media download unavailable';
+        const expired = /403|404|410|gone|expired/i.test(msg);
+        if (db.getStatus().connected && job.mediaId) {
+          await MediaDownloadJobModel.markFailedOrExpiredByMediaId(job.mediaId, {
+            expired,
+            error: msg,
+          }).catch(() => {});
+        }
+        messageEvents.emit('media:updated', {
+          type: 'media_failed',
+          salespersonId: job.salespersonId,
+          conversationId: job.conversationId,
+          messageId: job.messageId,
+          whatsappMessageId: job.whatsappMessageId,
+          mediaId: job.mediaId,
+          priority: job.priority,
+          expired,
+          error: msg,
+          timestamp: new Date().toISOString(),
+        });
+      },
+    });
+
+    durableSyncCoordinator.setHandlers({
+      compactPayload: (ctx, rawHistory, opts) => this._compactHistoryPayload(ctx, rawHistory, opts),
+      executeChunk: (ctx, compacted, opts) => this._executeCompactedHistorySync(ctx, compacted, opts),
     });
   }
 
   /**
-   * Background processor for messaging history (Workflow B)
-   * Applies the configurable 3-day window, resolves identities, batches DB writes, and reports progress.
-   * @param {Object} context
-   * @param {Object} historyData
+   * Bind current socket generation & paired JID to both background queues.
    */
-  static async processBackgroundHistorySync(context, historyData) {
-    const { salespersonId, salespersonName, socket } = context;
-    const { chats = [], contacts = [], messages = [], lidPnMappings = [] } = historyData || {};
-
-    const syncDays = getHistorySyncDays();
-    const syncWindowMs = syncDays * 24 * 60 * 60 * 1000;
-
-    // Calculate reference time and window boundaries
-    const now = Date.now();
-    let maxTs = 0;
-    for (const m of messages) {
-      const ts = extractTimestampMs(m.messageTimestamp);
-      if (ts > maxTs) maxTs = ts;
+  static bindSessionIdentity(salespersonId, identity = {}) {
+    this._ensureQueuesConfigured();
+    historySyncQueue.bindSessionIdentity(salespersonId, identity);
+    if (identity.socketGeneration !== undefined && identity.socketGeneration !== null) {
+      mediaDownloadQueue.bindSessionGeneration(salespersonId, identity.socketGeneration);
     }
-    const refTime = maxTs > 0 ? Math.max(now, maxTs) : now;
-    const cutoffTime = refTime - syncWindowMs;
-    const startDate = new Date(cutoffTime).toISOString();
-    const endDate = new Date(refTime).toISOString();
+  }
 
-    // 1. Initial State: Loading recent conversations
-    const initialProgress = {
-      messagesReceived: messages.length,
-      messagesWithinWindow: 0,
-      messagesSaved: 0,
-      messagesSkippedDuplicate: 0,
-      messagesOutsideWindow: 0,
-      messagesProcessed: 0,
-      customersDiscovered: 0,
-      totalMessagesInWindow: 0,
-      startDate,
-      endDate,
-      syncDays,
-      lastSyncAt: new Date().toISOString(),
-      error: null,
-      status: 'Loading recent conversations',
+  /**
+   * Cancels queued history & media tasks for a salesperson (disconnect, logout, purge, account switch).
+   */
+  static cancelSalespersonQueues(salespersonId, reason = 'cancelled') {
+    const historyCleared = historySyncQueue.cancelSalesperson(salespersonId, reason);
+    const mediaCleared = mediaDownloadQueue.cancelSalesperson(salespersonId, reason);
+    return { historyCleared, mediaCleared };
+  }
+
+  /**
+   * Gracefully drains active queue workers on server shutdown.
+   */
+  static async shutdownQueues(options = {}) {
+    const [historyDrain, mediaDrain, durableDrain] = await Promise.all([
+      historySyncQueue.shutdown(options),
+      mediaDownloadQueue.shutdown(options),
+      durableSyncCoordinator.shutdown(options),
+    ]);
+    return { historyDrain, mediaDrain, durableDrain };
+  }
+
+  /**
+   * Snapshot queue, live priority, durable staging, and DB pool metrics (no PII/secrets).
+   */
+  static getQueueMetrics() {
+    return {
+      history: historySyncQueue.getMetrics(),
+      durable: durableSyncCoordinator.getMetrics(),
+      media: mediaDownloadQueue.getMetrics(),
+      pool: getPoolMetrics(),
     };
-    await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Loading recent conversations', initialProgress);
-    messageEvents.emit('sync:progress', {
-      type: 'sync_progress',
-      salespersonId,
-      status: 'Loading recent conversations',
-      progress: initialProgress,
-      timestamp: new Date().toISOString(),
-    });
+  }
 
-    // 2. Process LID-to-Phone mappings
-    if (Array.isArray(lidPnMappings)) {
-      for (const mapping of lidPnMappings) {
-        if (mapping && mapping.lid && mapping.pn) {
-          await CustomerModel.storeLidMapping(salespersonId, mapping.lid, mapping.pn);
+  /**
+   * Resets per-session sync counters when starting a fresh connection / QR reset
+   * @param {string} salespersonId
+   */
+  static resetSessionSyncState(salespersonId, options = {}) {
+    if (!salespersonId) return;
+    this._ensureQueuesConfigured();
+    historySyncQueue.resetSession(salespersonId, options);
+    if (options.clearMedia !== false) {
+      mediaDownloadQueue.cancelSalesperson(salespersonId, options.reason || 'session_reset');
+    }
+    const state = getSessionState(salespersonId);
+    state.protocolStatus = {
+      initialBootstrapComplete: false,
+      recentSyncComplete: false,
+      recentSyncPaused: false,
+    };
+    state.cumulative = createEmptyCumulativeStats();
+  }
+
+  /**
+   * Clears bounded session identity/sync cache on disconnect/purge
+   * @param {string} salespersonId
+   */
+  static clearSessionIdentityCache(salespersonId) {
+    if (!salespersonId) return;
+    sessionStateCache.delete(salespersonId);
+  }
+
+  /**
+   * Records Baileys protocol-level 'messaging-history.status' events
+   * (e.g. INITIAL_BOOTSTRAP complete, RECENT complete with progress=100, or RECENT paused)
+   */
+  static recordProtocolHistoryStatus(salespersonId, statusEvt) {
+    if (!salespersonId || !statusEvt) return;
+    const state = getSessionState(salespersonId);
+    if (statusEvt.syncType === HistorySyncType.INITIAL_BOOTSTRAP && statusEvt.status === 'complete') {
+      state.protocolStatus.initialBootstrapComplete = true;
+    } else if (statusEvt.syncType === HistorySyncType.RECENT) {
+      if (statusEvt.status === 'complete') {
+        state.protocolStatus.recentSyncComplete = true;
+        state.protocolStatus.recentSyncPaused = false;
+      } else if (statusEvt.status === 'paused') {
+        state.protocolStatus.recentSyncPaused = true;
+      }
+    }
+  }
+
+  /**
+   * Synchronously compacts & pre-filters a raw Baileys 'messaging-history.set' payload
+   * BEFORE storing it inside the bounded in-memory queue. Strips >72h messages, protocols,
+   * broadcasts, and unreferenced bulky fields. Executes zero DB queries.
+   */
+  static _compactHistoryPayload(context, historyData, options = {}) {
+    const {
+      chats = [],
+      contacts = [],
+      messages = [],
+      lidPnMappings = [],
+      syncType = undefined,
+      progress: protocolProgress = undefined,
+    } = historyData || {};
+
+    const syncHours = getHistorySyncHours();
+    const syncWindowMs = syncHours * 60 * 60 * 1000;
+    const runNowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+    const cutoffTime = runNowMs - syncWindowMs;
+
+    const eligibleEntries = [];
+    let messagesOutsideWindow = 0;
+    let messagesInvalidTimestamp = 0;
+    let unsupportedMessagesSkipped = 0;
+    let mediaOperationsAvoided = 0;
+
+    if (Array.isArray(messages)) {
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m || !m.key || !m.key.remoteJid) {
+          unsupportedMessagesSkipped++;
+          continue;
         }
+        const remoteJid = m.key.remoteJid;
+        if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast')) {
+          unsupportedMessagesSkipped++;
+          continue;
+        }
+        if (m.message?.protocolMessage || m.messageStubType) {
+          unsupportedMessagesSkipped++;
+          continue;
+        }
+
+        const parsedTs = parseHistoricalTimestampMs(m.messageTimestamp, { nowMs: runNowMs });
+        if (parsedTs === null) {
+          messagesInvalidTimestamp++;
+          if (hasMediaPayload(m)) mediaOperationsAvoided++;
+          continue;
+        }
+
+        if (parsedTs < cutoffTime) {
+          messagesOutsideWindow++;
+          if (hasMediaPayload(m)) mediaOperationsAvoided++;
+          continue;
+        }
+
+        // Retain only fields required for normalization & deferred media download
+        const compactMsg = {
+          key: {
+            id: m.key.id,
+            remoteJid: m.key.remoteJid,
+            fromMe: m.key.fromMe,
+            participant: m.key.participant,
+          },
+          messageTimestamp: parsedTs,
+          pushName: m.pushName,
+          message: m.message,
+        };
+        eligibleEntries.push({ rawMsg: compactMsg, ts: parsedTs });
       }
     }
 
-    // 3. Process contacts with strict priority order
-    let customersDiscovered = 0;
+    // Sort newest-first so newest previews and chats appear first progressively (and partial trim keeps newest)
+    eligibleEntries.sort((a, b) => b.ts - a.ts);
+
+    const compactContacts = [];
     if (Array.isArray(contacts)) {
-      for (const contact of contacts) {
-        if (!contact || !contact.id || contact.id === 'status@broadcast') continue;
-        const jid = contact.id;
+      for (let i = 0; i < contacts.length; i++) {
+        const c = contacts[i];
+        if (!c || !c.id || c.id === 'status@broadcast' || c.id.endsWith('@broadcast')) continue;
+        compactContacts.push({
+          id: c.id,
+          name: c.name,
+          verifiedName: c.verifiedName,
+          notify: c.notify,
+          phoneNumber: c.phoneNumber,
+          lid: c.lid,
+        });
+      }
+    }
+
+    const compactChats = [];
+    if (Array.isArray(chats)) {
+      for (let i = 0; i < chats.length; i++) {
+        const ch = chats[i];
+        if (!ch || !ch.id || ch.id === 'status@broadcast' || ch.id.endsWith('@broadcast')) continue;
+        compactChats.push({
+          id: ch.id,
+          name: ch.name,
+          displayName: ch.displayName,
+        });
+      }
+    }
+
+    const compactLidPn = [];
+    if (Array.isArray(lidPnMappings)) {
+      for (let i = 0; i < lidPnMappings.length; i++) {
+        const m = lidPnMappings[i];
+        if (!m || !m.lid || !m.pn) continue;
+        compactLidPn.push({ lid: m.lid, pn: m.pn });
+      }
+    }
+
+    return {
+      _compacted: true,
+      syncType,
+      progress: protocolProgress,
+      runNowMs,
+      cutoffTime,
+      syncHours,
+      contacts: compactContacts,
+      chats: compactChats,
+      lidPnMappings: compactLidPn,
+      eligibleEntries,
+      preFiltered: {
+        messagesReceived: Array.isArray(messages) ? messages.length : 0,
+        messagesWithinWindow: eligibleEntries.length,
+        messagesOutsideWindow,
+        messagesInvalidTimestamp,
+        unsupportedMessagesSkipped,
+        mediaOperationsAvoided,
+        originalContactsCount: Array.isArray(contacts) ? contacts.length : 0,
+        originalChatsCount: Array.isArray(chats) ? chats.length : 0,
+      },
+    };
+  }
+
+  /**
+   * Enqueues Baileys 'messaging-history.set' event into the bounded, fair background scheduler.
+   * Pre-compacts >72h payloads immediately and never blocks live messages or WhatsApp socket events.
+   * @param {Object} context
+   * @param {Object} historyData
+   */
+  static handleMessagingHistory(context, historyData, options = {}) {
+    const { salespersonId, salespersonName } = context || {};
+    if (!salespersonId) return { accepted: false, reason: 'missing_salesperson' };
+    if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) {
+      perfLogger.logPerf('wa.queue.stale_discarded', {
+        salespersonId,
+        reason: 'enqueue_stale_socket',
+      });
+      return { accepted: false, reason: 'stale_socket', done: Promise.resolve({ status: 'stale_discarded' }) };
+    }
+
+    this._ensureQueuesConfigured();
+    const enqueueOutcome = historySyncQueue.enqueue(context, historyData, options);
+    const metrics = historySyncQueue.getMetrics();
+    activeHistoryQueueDepth = metrics.pendingChunks + metrics.activeWorkers;
+
+    perfLogger.logPerf('wa.history.enqueued', {
+      salespersonId,
+      historySyncMode: context.historySyncMode || getHistorySyncMode(),
+      syncType: historyData?.syncType ?? null,
+      queueDepth: activeHistoryQueueDepth,
+      pendingChunks: metrics.pendingChunks,
+      pendingMessages: metrics.pendingMessages,
+      accepted: enqueueOutcome.accepted,
+      overflow: Boolean(enqueueOutcome.overflow),
+      messagesReceived: Array.isArray(historyData?.messages) ? historyData.messages.length : 0,
+    });
+
+    console.log(
+      `[WhatsApp Event][${salespersonName}] ${enqueueOutcome.accepted ? 'Enqueued' : 'Shed (capacity)'} background history sync chunk (pendingChunks=${metrics.pendingChunks}, activeWorkers=${metrics.activeWorkers})`
+    );
+
+    return enqueueOutcome;
+  }
+
+  /**
+   * Phase 7B Durable History Acceptance Entry Point (called by live WhatsApp provider).
+   * Waits for durable PostgreSQL encrypted staging BEFORE acknowledging acceptance.
+   * Never silently drops eligible work when DB is unavailable or staging capacity is full.
+   */
+  static async acceptDurableHistoryChunk(context, historyData, options = {}) {
+    const { salespersonId, salespersonName } = context || {};
+    if (!salespersonId) {
+      return { accepted: false, durable: false, reason: 'missing_salesperson' };
+    }
+    if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) {
+      perfLogger.logPerf('wa.queue.stale_discarded', {
+        salespersonId,
+        reason: 'enqueue_stale_socket',
+      });
+      return { accepted: false, durable: false, reason: 'stale_socket' };
+    }
+
+    this._ensureQueuesConfigured();
+    const compacted = this._compactHistoryPayload(context, historyData, options);
+    const eligibleCount = compacted.eligibleEntries?.length || 0;
+    const receivedCount = compacted.preFiltered?.messagesReceived || 0;
+    const sessionState = getSessionState(salespersonId);
+
+    // Non-production offline fallback (when DB not connected and real DB not enforced)
+    const dbConnected = db.getStatus().connected;
+    const requireRealDb = process.env.DB_REQUIRE_REAL === 'true' || config.env === 'production';
+    if (!dbConnected && !requireRealDb) {
+      const memRes = this.handleMessagingHistory(context, compacted, options);
+      return { ...memRes, durable: false, reason: memRes.accepted ? 'in_memory_fallback' : memRes.reason };
+    }
+
+    // If zero eligible messages AND zero metadata/status change, still allow status completion evaluation cleanly
+    if (
+      eligibleCount === 0 &&
+      (compacted.contacts?.length || 0) === 0 &&
+      (compacted.chats?.length || 0) === 0 &&
+      (compacted.lidPnMappings?.length || 0) === 0
+    ) {
+      const doneRes = await this._executeCompactedHistorySync(context, compacted, options);
+      return { accepted: true, durable: true, eligibleCount: 0, syncProgress: doneRes };
+    }
+
+    const stageRes = await durableSyncCoordinator.stageHistoryChunk(context, compacted, options);
+    if (!stageRes.accepted) {
+      sessionState.cumulative.messagesReceived += receivedCount;
+      sessionState.cumulative.messagesWithinWindow += eligibleCount;
+      sessionState.cumulative.rejectedUnstagedMessages =
+        (sessionState.cumulative.rejectedUnstagedMessages || 0) + eligibleCount;
+      sessionState.cumulative.overflowed = Boolean(stageRes.overflow);
+
+      const errStatus = stageRes.reason === 'durable_capacity_exceeded'
+        ? 'Synchronization partially completed'
+        : 'Synchronization stalled (DB unavailable)';
+      const gapProgress = {
+        ...sessionState.cumulative,
+        overflow: Boolean(stageRes.overflow),
+        historyCoverage: 'partial',
+        historySyncCompleted: false,
+        rejectedUnstagedMessages: sessionState.cumulative.rejectedUnstagedMessages,
+        error: `Could not durably stage ${eligibleCount} recent message(s): ${stageRes.reason}`,
+        lastSyncAt: new Date().toISOString(),
+      };
+      if (db.getStatus().connected) {
+        await WhatsAppSessionModel.updateSyncStatus(salespersonId, errStatus, gapProgress).catch(() => {});
+      }
+      messageEvents.emit('sync:progress', {
+        type: 'sync_progress',
+        salespersonId,
+        status: errStatus,
+        historySyncCompleted: false,
+        historyCoverage: 'partial',
+        progress: gapProgress,
+        timestamp: new Date().toISOString(),
+      });
+      return stageRes;
+    }
+
+    sessionState.cumulative.durableStagedMessages =
+      (sessionState.cumulative.durableStagedMessages || 0) + (stageRes.duplicate ? 0 : eligibleCount);
+
+    console.log(
+      `[WhatsApp Event][${salespersonName || salespersonId}] Durably staged chunk job=${stageRes.jobId} (eligible=${eligibleCount}, dup=${Boolean(stageRes.duplicate)})`
+    );
+
+    return {
+      accepted: true,
+      durable: true,
+      duplicate: Boolean(stageRes.duplicate),
+      jobId: stageRes.jobId,
+      eligibleCount,
+      storagePressurePct: stageRes.storagePressurePct,
+      highWaterActive: Boolean(stageRes.highWaterActive),
+    };
+  }
+
+  /**
+   * Recover pending durable media download jobs once a salesperson socket connects.
+   */
+  static async recoverPendingMediaForSession(context) {
+    const salespersonId = context?.salespersonId;
+    if (!salespersonId || !context?.socket || !db.getStatus().connected) {
+      return { recovered: 0 };
+    }
+    this._ensureQueuesConfigured();
+    const pendingRows = await MediaDownloadJobModel.listRecoverableForSalesperson(salespersonId, {
+      accountEpoch: context.accountEpoch ? Number(context.accountEpoch) : null,
+      limit: 250,
+    }).catch(() => []);
+
+    let recovered = 0;
+    for (const row of pendingRows) {
+      if (!row.encrypted_download_meta) {
+        await MediaDownloadJobModel.markFailedOrExpiredByMediaId(row.media_id, {
+          expired: true,
+          error: 'Missing encrypted download metadata on restart',
+        }).catch(() => {});
+        continue;
+      }
+      try {
+        const rawMsg = MediaDownloadJobModel.decryptDownloadMeta(row.encrypted_download_meta);
+        const enq = mediaDownloadQueue.enqueue({
+          priority: row.priority === 'live' ? 'live' : 'history',
+          salespersonId,
+          conversationId: row.conversation_id || null,
+          messageId: row.message_id || null,
+          whatsappMessageId: row.whatsapp_message_id || null,
+          mediaId: row.media_id,
+          rawMsg,
+          socket: context.socket,
+          fileName: row.file_name,
+          mimeType: row.mime_type,
+          socketGeneration: context.socketGeneration ?? null,
+          isSocketCurrent: context.isSocketCurrent || null,
+        });
+        if (enq.accepted) {
+          recovered++;
+          durableSyncCoordinator.metrics.mediaJobsRecovered++;
+        }
+      } catch (decErr) {
+        await MediaDownloadJobModel.markFailedOrExpiredByMediaId(row.media_id, {
+          expired: true,
+          error: `Media metadata decrypt error: ${decErr.message}`,
+        }).catch(() => {});
+      }
+    }
+    return { recovered };
+  }
+
+  /**
+   * Direct / compatibility entry point for historical sync processing.
+   * Compacts raw payload first, then runs the bounded batch pipeline.
+   */
+  static async processBackgroundHistorySync(context, historyData, options = {}) {
+    const compacted = historyData?._compacted
+      ? historyData
+      : this._compactHistoryPayload(context, historyData, options);
+    return this._executeCompactedHistorySync(context, compacted, options);
+  }
+
+  /**
+   * Executes a pre-compacted 72h historical chunk using Phase 4 bulk SQL transactions,
+   * with generation checks before every batch, live-priority yields between batches,
+   * and bounded MediaDownloadQueue delegation for any downloadable media attachments.
+   */
+  static async _executeCompactedHistorySync(context, compacted, options = {}) {
+    const syncStartAt = Date.now();
+    const { salespersonId, salespersonName, socket } = context;
+    const {
+      chats = [],
+      contacts = [],
+      lidPnMappings = [],
+      eligibleEntries = [],
+      syncType = undefined,
+      progress: protocolProgress = undefined,
+      preFiltered = {},
+      overflowTrimmedMessages = 0,
+    } = compacted || {};
+
+    if (typeof options.checkAborted === 'function' && options.checkAborted()) {
+      return { aborted: true, reason: 'stale_before_start' };
+    }
+
+    const syncHours = compacted.syncHours || getHistorySyncHours();
+    const syncDays = Math.max(1, Math.round(syncHours / 24));
+    const syncMode = context.historySyncMode || getHistorySyncMode();
+    const runNowMs = compacted.runNowMs || (typeof options.nowMs === 'number' ? options.nowMs : Date.now());
+    const syncWindowMs = syncHours * 60 * 60 * 1000;
+    const cutoffTime = compacted.cutoffTime || (runNowMs - syncWindowMs);
+    const startDate = new Date(cutoffTime).toISOString();
+    const endDate = new Date(runNowMs).toISOString();
+
+    const messagesReceived = preFiltered.messagesReceived ?? eligibleEntries.length;
+    const messagesOutsideWindow = preFiltered.messagesOutsideWindow ?? 0;
+    const messagesInvalidTimestamp = preFiltered.messagesInvalidTimestamp ?? 0;
+    const unsupportedMessagesSkipped = preFiltered.unsupportedMessagesSkipped ?? 0;
+    const mediaOperationsAvoided = preFiltered.mediaOperationsAvoided ?? 0;
+
+    const sessionState = getSessionState(salespersonId);
+    const dbOpCounter = {
+      count: 0,
+      inc(n = 1) {
+        this.count += n;
+      },
+    };
+
+    const cum = sessionState.cumulative;
+    const batchStartIso = new Date().toISOString();
+    cum.startDate = cum.startDate ? (cum.startDate < startDate ? cum.startDate : startDate) : startDate;
+    cum.endDate = cum.endDate ? (cum.endDate > endDate ? cum.endDate : endDate) : endDate;
+    cum.lastSyncAt = batchStartIso;
+    if (options.sessionOverflowed || overflowTrimmedMessages > 0) {
+      cum.overflowed = true;
+    }
+
+    // 1. Index payload LID mappings, contacts, and chats purely in-memory (0 DB ops)
+    const localLidToPn = new Map();
+    const localPnToLid = new Map();
+    if (Array.isArray(lidPnMappings)) {
+      for (const m of lidPnMappings) {
+        if (!m || !m.lid || !m.pn) continue;
+        localLidToPn.set(m.lid, m.pn);
+        localPnToLid.set(m.pn, m.lid);
+        boundedMapSet(sessionState.lidToPn, m.lid, m.pn);
+        boundedMapSet(sessionState.pnToLid, m.pn, m.lid);
+      }
+    }
+
+    const contactsByJid = new Map();
+    const contactsByPhone = new Map();
+    const contactsByLid = new Map();
+    if (Array.isArray(contacts)) {
+      for (const c of contacts) {
+        if (!c || !c.id || c.id === 'status@broadcast' || c.id.endsWith('@broadcast')) continue;
+        const jid = c.id;
         const isGroup = jid.endsWith('@g.us');
         const isLid = jid.endsWith('@lid');
 
         let cleanPhone = null;
         if (!isGroup) {
-          if (contact.phoneNumber) {
-            cleanPhone = extractCleanPhone(contact.phoneNumber);
-          } else if (!isLid) {
-            cleanPhone = extractCleanPhone(jid);
-          }
+          if (c.phoneNumber) cleanPhone = extractCleanPhone(c.phoneNumber);
+          else if (!isLid) cleanPhone = extractCleanPhone(jid);
         }
 
-        if (contact.lid && (contact.phoneNumber || (!isLid && jid))) {
-          const pnJid = contact.phoneNumber || jid;
-          await CustomerModel.storeLidMapping(salespersonId, contact.lid, pnJid);
+        if (c.lid && (c.phoneNumber || (!isLid && jid))) {
+          const pnJid = c.phoneNumber || jid;
+          localLidToPn.set(c.lid, pnJid);
+          localPnToLid.set(pnJid, c.lid);
+          boundedMapSet(sessionState.lidToPn, c.lid, pnJid);
+          boundedMapSet(sessionState.pnToLid, pnJid, c.lid);
         }
 
-        const rawName = contact.name || contact.verifiedName || contact.notify || null;
+        const rawName = c.name || c.verifiedName || c.notify || null;
         const displayName = CustomerModel.sanitizeDisplayName(rawName, cleanPhone, jid);
+        const existingCached = sessionState.contactsByJid.get(jid);
+        const mergedDisplayName = displayName || existingCached?.displayName || null;
 
-        try {
-          const customer = await CustomerModel.upsert({
-            salespersonId,
-            whatsappId: jid,
-            phoneNumber: cleanPhone,
-            displayName,
-            contactType: isGroup ? 'group' : 'individual',
-            lidJid: isLid ? jid : (contact.lid || null),
-          });
+        const normalizedContact = {
+          jid,
+          isGroup,
+          isLid,
+          cleanPhone: cleanPhone || existingCached?.cleanPhone || null,
+          lidJid: isLid ? jid : (c.lid || existingCached?.lidJid || null),
+          pnJid: c.phoneNumber || (!isLid && !isGroup ? jid : existingCached?.pnJid || null),
+          displayName: mergedDisplayName,
+        };
 
-          if (displayName && cleanPhone) {
-            await CustomerModel.updateDisplayNameByPhone(salespersonId, cleanPhone, displayName);
-          }
-
-          if (customer) {
-            customersDiscovered++;
-            await ConversationModel.findOrCreate(salespersonId, customer.id);
-          }
-        } catch {
-          // Continue on individual contact error
+        contactsByJid.set(jid, normalizedContact);
+        if (normalizedContact.cleanPhone) contactsByPhone.set(normalizedContact.cleanPhone, normalizedContact);
+        if (normalizedContact.lidJid) contactsByLid.set(normalizedContact.lidJid, normalizedContact);
+        boundedMapSet(sessionState.contactsByJid, jid, normalizedContact);
+        if (normalizedContact.lidJid && normalizedContact.lidJid !== jid) {
+          boundedMapSet(sessionState.contactsByJid, normalizedContact.lidJid, normalizedContact);
         }
       }
     }
 
-    // 4. Process chats
+    const chatsByJid = new Map();
     if (Array.isArray(chats)) {
       for (const chat of chats) {
-        if (!chat || !chat.id || chat.id === 'status@broadcast') continue;
+        if (!chat || !chat.id || chat.id === 'status@broadcast' || chat.id.endsWith('@broadcast')) continue;
         const jid = chat.id;
         const isGroup = jid.endsWith('@g.us');
         const isLid = jid.endsWith('@lid');
         const cleanPhone = isGroup ? null : extractCleanPhone(jid);
+        const existingCached = sessionState.chatsByJid.get(jid);
 
         let groupSubject = null;
         let displayName = null;
-
         if (isGroup) {
-          groupSubject = CustomerModel.sanitizeDisplayName(chat.name || chat.displayName || null, null, jid);
+          groupSubject = CustomerModel.sanitizeDisplayName(chat.name || chat.displayName || null, null, jid) || existingCached?.groupSubject || null;
           if (groupSubject) {
             groupSubjectCache.set(jid, groupSubject);
             displayName = groupSubject;
-          } else if (socket) {
-            this.fetchAndStoreGroupMetadata(socket, salespersonId, jid).catch(() => {});
           }
         } else {
-          displayName = CustomerModel.sanitizeDisplayName(chat.displayName || chat.name || null, cleanPhone, jid);
+          displayName = CustomerModel.sanitizeDisplayName(chat.displayName || chat.name || null, cleanPhone, jid) || existingCached?.displayName || null;
         }
 
-        try {
-          const customer = await CustomerModel.upsert({
-            salespersonId,
-            whatsappId: jid,
-            phoneNumber: cleanPhone,
-            displayName,
-            contactType: isGroup ? 'group' : 'individual',
-            groupSubject,
-            lidJid: isLid ? jid : null,
-          });
-
-          if (customer) {
-            customersDiscovered++;
-            await ConversationModel.findOrCreate(salespersonId, customer.id);
-          }
-        } catch {
-          // Continue on individual chat error
-        }
+        const normalizedChat = { jid, isGroup, isLid, cleanPhone, groupSubject, displayName };
+        chatsByJid.set(jid, normalizedChat);
+        boundedMapSet(sessionState.chatsByJid, jid, normalizedChat);
       }
     }
 
-    // 5. Filter historical messages to configured window (default 3 days)
-    const recentMessages = [];
-    let messagesOutsideWindow = 0;
-    if (Array.isArray(messages)) {
-      for (const m of messages) {
-        const ts = extractTimestampMs(m.messageTimestamp);
-        if (ts >= cutoffTime) {
-          recentMessages.push(m);
-        } else {
-          messagesOutsideWindow++;
-        }
-      }
-    }
+    const recentMessages = eligibleEntries.map((e) => e.rawMsg);
 
-    // Prioritize newest messages first!
-    recentMessages.sort((a, b) => {
-      const tsA = extractTimestampMs(a.messageTimestamp);
-      const tsB = extractTimestampMs(b.messageTimestamp);
-      return tsB - tsA;
-    });
+    // 3. Emit initial progress notice
+    cum.messagesReceived += messagesReceived;
+    cum.messagesWithinWindow += recentMessages.length;
+    cum.messagesOutsideWindow += messagesOutsideWindow;
+    cum.messagesInvalidTimestamp += messagesInvalidTimestamp;
+    cum.unsupportedMessagesSkipped += unsupportedMessagesSkipped;
+    cum.mediaOperationsAvoided += mediaOperationsAvoided;
 
-    console.log(
-      `[MessageHandler][${salespersonName}] Prioritizing ${recentMessages.length} of ${messages.length} messages within ${syncDays}-day window (${messagesOutsideWindow} older messages outside window, newest first)`
-    );
-
-    // 6. Synchronizing recent messages in batches of 50
-    const BATCH_SIZE = 50;
-    let processedCount = 0;
-    let messagesSaved = 0;
-    let messagesSkippedDuplicate = 0;
-    let hasBatchErrors = false;
-
-    const syncInitialProgress = {
-      messagesReceived: messages.length,
-      messagesWithinWindow: recentMessages.length,
-      messagesSaved: 0,
-      messagesSkippedDuplicate: 0,
-      messagesOutsideWindow,
-      messagesProcessed: 0,
-      customersDiscovered,
-      totalMessagesInWindow: recentMessages.length,
-      startDate,
-      endDate,
+    const initialProgress = {
+      ...cum,
+      totalMessagesInWindow: cum.messagesWithinWindow,
       syncDays,
-      lastSyncAt: new Date().toISOString(),
+      syncHours,
+      historySyncMode: syncMode,
+      lastBatch: {
+        syncType: syncType ?? null,
+        messagesReceived,
+        messagesEligible: recentMessages.length,
+        messagesOutsideWindow,
+        messagesInvalidTimestamp,
+        unsupportedMessagesSkipped,
+      },
       error: null,
-      status: 'Synchronizing recent messages',
+      status: 'Loading recent conversations',
     };
-    await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Synchronizing recent messages', syncInitialProgress);
+
+    dbOpCounter.inc();
+    await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Loading recent conversations', initialProgress);
     messageEvents.emit('sync:progress', {
       type: 'sync_progress',
       salespersonId,
-      status: 'Synchronizing recent messages',
-      progress: syncInitialProgress,
+      status: 'Loading recent conversations',
+      historySyncCompleted: false,
+      progress: initialProgress,
       timestamp: new Date().toISOString(),
     });
 
-    for (let i = 0; i < recentMessages.length; i += BATCH_SIZE) {
-      const batch = recentMessages.slice(i, i + BATCH_SIZE);
-      try {
-        const batchResults = await this.handleMessagesUpsert(context, { messages: batch, type: 'append' });
-        processedCount += batch.length;
-        if (Array.isArray(batchResults)) {
-          for (const res of batchResults) {
-            if (res?.message) {
-              messagesSaved++;
-            } else {
-              messagesSkippedDuplicate++;
-            }
-          }
-          // Account for messages skipped by in-memory deduplication before DB insert
-          const notPersisted = batch.length - batchResults.length;
-          if (notPersisted > 0) {
-            messagesSkippedDuplicate += notPersisted;
-          }
-        }
-      } catch (batchErr) {
-        hasBatchErrors = true;
-        console.error(`[MessageHandler][${salespersonName}] Batch sync write error:`, batchErr.message);
+    // 4. Identify unique customers/identities touched ONLY by eligible messages
+    const requiredJids = new Set();
+    const requiredPhones = new Set();
+
+    for (const m of recentMessages) {
+      const rJid = m.key.remoteJid;
+      requiredJids.add(rJid);
+      boundedSetAdd(sessionState.eligibleJids, rJid);
+
+      const cleanP = extractCleanPhone(rJid);
+      if (cleanP) {
+        requiredPhones.add(cleanP);
+        boundedSetAdd(sessionState.eligiblePhones, cleanP);
       }
 
-      const currentProgress = {
-        messagesReceived: messages.length,
-        messagesWithinWindow: recentMessages.length,
-        messagesSaved,
-        messagesSkippedDuplicate,
-        messagesOutsideWindow,
-        messagesProcessed: processedCount,
-        customersDiscovered,
-        totalMessagesInWindow: recentMessages.length,
-        startDate,
-        endDate,
-        syncDays,
-        lastSyncAt: new Date().toISOString(),
-        error: hasBatchErrors ? 'Encountered transient write issues during batch' : null,
-        status: 'Synchronizing recent messages',
-      };
+      if (m.key.participant) {
+        requiredJids.add(m.key.participant);
+        boundedSetAdd(sessionState.eligibleJids, m.key.participant);
+        const partPhone = extractCleanPhone(m.key.participant);
+        if (partPhone) requiredPhones.add(partPhone);
+      }
 
-      await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Synchronizing recent messages', currentProgress);
-      messageEvents.emit('sync:progress', {
-        type: 'sync_progress',
-        salespersonId,
-        status: 'Synchronizing recent messages',
-        progress: currentProgress,
-        timestamp: new Date().toISOString(),
-      });
+      const mappedPn = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid);
+      if (mappedPn) {
+        requiredJids.add(mappedPn);
+        boundedSetAdd(sessionState.eligibleJids, mappedPn);
+        const mappedPhone = extractCleanPhone(mappedPn);
+        if (mappedPhone) requiredPhones.add(mappedPhone);
+      }
 
-      // Cooperative scheduling: yield event loop to let live messages process without latency
-      await new Promise((resolve) => setImmediate(resolve));
+      const mappedLid = localPnToLid.get(rJid) || sessionState.pnToLid.get(rJid);
+      if (mappedLid) {
+        requiredJids.add(mappedLid);
+        boundedSetAdd(sessionState.eligibleJids, mappedLid);
+      }
     }
 
-    const finalStatus = hasBatchErrors
-      ? 'Synchronization partially completed'
-      : 'Synchronization completed';
+    let identityMappingsProcessed = 0;
+    let relevantContactsProcessed = 0;
+    let relevantChatsProcessed = 0;
+    const touchedCustomerIds = new Set();
+    const seenContactKeys = new Set();
+    const seenChatKeys = new Set();
+
+    for (const jid of requiredJids) {
+      const cleanP = extractCleanPhone(jid);
+      const cInfo =
+        contactsByJid.get(jid) ||
+        contactsByLid.get(jid) ||
+        (cleanP ? contactsByPhone.get(cleanP) : null) ||
+        sessionState.contactsByJid.get(jid);
+      if (cInfo && !seenContactKeys.has(cInfo.jid)) {
+        seenContactKeys.add(cInfo.jid);
+        relevantContactsProcessed++;
+      }
+      const chInfo = chatsByJid.get(jid) || sessionState.chatsByJid.get(jid);
+      if (chInfo && !seenChatKeys.has(chInfo.jid)) {
+        seenChatKeys.add(chInfo.jid);
+        relevantChatsProcessed++;
+      }
+    }
+
+    // Metadata-only / PUSH_NAME event handling: bulk-enrich ONLY existing relevant customers (0 new rows created)
+    const isMetadataOnlyEvent = recentMessages.length === 0 && (contactsByJid.size > 0 || chatsByJid.size > 0 || localLidToPn.size > 0);
+    if (isMetadataOnlyEvent) {
+      if (typeof options.checkAborted === 'function' && options.checkAborted()) {
+        return { aborted: true, reason: 'stale_before_metadata' };
+      }
+      dbOpCounter.inc();
+      const existingCustomers = await CustomerModel.findBySalespersonId(salespersonId, { limit: 2000 });
+      const existingByJid = new Map();
+      const existingByPhone = new Map();
+
+      for (const ec of existingCustomers) {
+        if (ec.whatsapp_id) existingByJid.set(ec.whatsapp_id, ec);
+        if (ec.lid_jid) existingByJid.set(ec.lid_jid, ec);
+        if (ec.phone_number) existingByPhone.set(ec.phone_number, ec);
+      }
+
+      const lidUpdates = [];
+      for (const [lid, pn] of localLidToPn.entries()) {
+        const pnClean = extractCleanPhone(pn);
+        if (existingByJid.has(lid) || existingByJid.has(pn) || (pnClean && existingByPhone.has(pnClean))) {
+          lidUpdates.push({ lid, pn });
+        }
+      }
+      if (lidUpdates.length > 0) {
+        dbOpCounter.inc();
+        identityMappingsProcessed += await CustomerModel.storeLidMappingsBatch(salespersonId, lidUpdates);
+      }
+
+      const metadataUpserts = [];
+      for (const contactInfo of contactsByJid.values()) {
+        const match =
+          existingByJid.get(contactInfo.jid) ||
+          (contactInfo.lidJid ? existingByJid.get(contactInfo.lidJid) : null) ||
+          (contactInfo.cleanPhone ? existingByPhone.get(contactInfo.cleanPhone) : null);
+        if (!match) continue;
+        relevantContactsProcessed++;
+        if (contactInfo.displayName) {
+          metadataUpserts.push({
+            whatsappId: match.whatsapp_id,
+            phoneNumber: contactInfo.cleanPhone || match.phone_number,
+            displayName: contactInfo.displayName,
+            contactType: match.contact_type || 'individual',
+            lidJid: contactInfo.lidJid || match.lid_jid,
+          });
+        }
+      }
+      for (const chatInfo of chatsByJid.values()) {
+        const match =
+          existingByJid.get(chatInfo.jid) ||
+          (chatInfo.cleanPhone ? existingByPhone.get(chatInfo.cleanPhone) : null);
+        if (!match) continue;
+        relevantChatsProcessed++;
+        if ((chatInfo.groupSubject && chatInfo.isGroup) || chatInfo.displayName) {
+          metadataUpserts.push({
+            whatsappId: match.whatsapp_id,
+            phoneNumber: chatInfo.cleanPhone || match.phone_number,
+            displayName: chatInfo.groupSubject || chatInfo.displayName,
+            contactType: chatInfo.isGroup ? 'group' : (match.contact_type || 'individual'),
+            groupSubject: chatInfo.groupSubject || match.group_subject,
+          });
+        }
+      }
+      if (metadataUpserts.length > 0) {
+        dbOpCounter.inc();
+        await CustomerModel.upsertBatch(salespersonId, metadataUpserts);
+      }
+    }
+
+    const unrelatedContactsSkipped = Math.max(0, contactsByJid.size - relevantContactsProcessed);
+    const unrelatedChatsSkipped = Math.max(0, chatsByJid.size - relevantChatsProcessed);
+
+    cum.customersDiscovered = Math.max(cum.customersDiscovered, sessionState.eligibleJids.size, seenContactKeys.size, seenChatKeys.size);
+
+    const BATCH_SIZE = getHistoryBatchSize();
+    console.log(
+      `[MessageHandler][${salespersonName}] Phase 5 bulk-filtered history: ${recentMessages.length}/${messagesReceived} eligible (within ${syncHours}h, batchSize=${BATCH_SIZE}), ${messagesOutsideWindow} aged out, ${messagesInvalidTimestamp} invalid ts, contacts ${relevantContactsProcessed}/${contactsByJid.size}, chats ${relevantChatsProcessed}/${chatsByJid.size}`
+    );
+
+    // 5. Deduplicate & normalize eligible messages, then persist in bounded SQL batch transactions
+    let processedCount = 0;
+    let messagesSaved = 0;
+    let messagesSkippedDuplicate = 0;
+    let failedRowsCount = 0;
+    let failedBatchesCount = 0;
+    let totalRetryCount = 0;
+    let timeToFirstEligibleMessageMs = null;
+
+    const totalSqlBreakdown = {
+      customerLookupQueries: 0,
+      customerUpsertQueries: 0,
+      conversationUpsertQueries: 0,
+      messageInsertQueries: 0,
+      mediaMetadataQueries: 0,
+      conversationPreviewUpdateQueries: 0,
+      transactionControlQueries: 0,
+    };
+
+    if (recentMessages.length > 0) {
+      const normalizedContext = {
+        ...context,
+        _isHistoricalBatch: true,
+        _referenceNowMs: runNowMs,
+      };
+
+      const seenChunkMsgIds = new Set();
+      const eligibleNormalized = [];
+      let preChunkDuplicates = 0;
+
+      for (const entry of eligibleEntries) {
+        const normalized = this.normalizeMessage(normalizedContext, entry.rawMsg);
+        if (!normalized) {
+          failedRowsCount++;
+          continue;
+        }
+        if (seenChunkMsgIds.has(normalized.messageId)) {
+          preChunkDuplicates++;
+          continue;
+        }
+        seenChunkMsgIds.add(normalized.messageId);
+        eligibleNormalized.push({ normalized, rawMsg: entry.rawMsg });
+      }
+      messagesSkippedDuplicate += preChunkDuplicates;
+      processedCount += preChunkDuplicates;
+
+      for (let i = 0; i < eligibleNormalized.length; i += BATCH_SIZE) {
+        // Guard against stale/disconnected/reset session BEFORE opening next DB transaction
+        if (typeof options.checkAborted === 'function' && options.checkAborted()) {
+          return { aborted: true, processedBeforeAbort: processedCount, messagesSaved };
+        }
+
+        // Yield between batches if live traffic has active priority (with starvation protection)
+        if (i > 0 && typeof options.yieldBetweenBatches === 'function') {
+          const yieldRes = await options.yieldBetweenBatches();
+          if (yieldRes?.aborted || (typeof options.checkAborted === 'function' && options.checkAborted())) {
+            return { aborted: true, processedBeforeAbort: processedCount, messagesSaved };
+          }
+        }
+
+        const batch = eligibleNormalized.slice(i, i + BATCH_SIZE);
+        const isFinalBatch = i + BATCH_SIZE >= eligibleNormalized.length;
+
+        const batchOutcome = await this._persistHistoricalBatchWithRetry({
+          context,
+          salespersonId,
+          salespersonName,
+          socket,
+          batch,
+          sessionState,
+          localLidToPn,
+          contactsByJid,
+          contactsByLid,
+          contactsByPhone,
+          chatsByJid,
+          onBeforeBatchTx: typeof options.onBeforeBatchTx === 'function' ? options.onBeforeBatchTx : null,
+          onBeforeCommit: isFinalBatch && typeof options.onFinalBatchCommit === 'function'
+            ? async (txClient, batchData) => {
+                await options.onFinalBatchCommit(txClient, {
+                  messagesSaved: messagesSaved + (batchData?.insertedRows?.length || 0),
+                  messagesSkippedDuplicate: messagesSkippedDuplicate + (batchData?.duplicatesSkipped || 0),
+                  failedRowsCount,
+                });
+              }
+            : null,
+        });
+
+        processedCount += batch.length;
+        messagesSaved += batchOutcome.insertedRows.length;
+        messagesSkippedDuplicate += batchOutcome.duplicatesSkipped;
+        failedRowsCount += batchOutcome.failedRows;
+        totalRetryCount += batchOutcome.retryCount;
+        identityMappingsProcessed += batchOutcome.identityMappingsProcessed;
+        if (batchOutcome.batchFailed) failedBatchesCount++;
+
+        for (const cid of batchOutcome.touchedCustomerIds) touchedCustomerIds.add(cid);
+
+        // Sum real SQL round trips from this batch transaction
+        const sql = batchOutcome.sqlStats;
+        totalSqlBreakdown.customerLookupQueries += sql.customerLookupQueries;
+        totalSqlBreakdown.customerUpsertQueries += sql.customerUpsertQueries;
+        totalSqlBreakdown.conversationUpsertQueries += sql.conversationUpsertQueries;
+        totalSqlBreakdown.messageInsertQueries += sql.messageInsertQueries;
+        totalSqlBreakdown.mediaMetadataQueries += sql.mediaMetadataQueries;
+        totalSqlBreakdown.conversationPreviewUpdateQueries += sql.conversationPreviewUpdateQueries;
+        totalSqlBreakdown.transactionControlQueries += sql.transactionControlQueries;
+        dbOpCounter.inc(sql.totalDbRoundTrips);
+
+        if (batchOutcome.insertedRows.length > 0 && timeToFirstEligibleMessageMs === null) {
+          timeToFirstEligibleMessageMs = Date.now() - syncStartAt;
+        }
+
+        // Check session staleness before post-commit emissions / media scheduling
+        if (typeof options.checkAborted === 'function' && options.checkAborted()) {
+          return { aborted: true, processedBeforeAbort: processedCount, messagesSaved };
+        }
+
+        // POST-COMMIT ONLY: Emit SSE events & enqueue bounded background media downloads
+        for (const item of batchOutcome.committedEmissions) {
+          messageEvents.emit('message', item.normalized);
+          const ssePayload = {
+            type: 'new_message',
+            isHistorical: true,
+            salespersonId,
+            customerId: item.customer?.id,
+            conversationId: item.conversation?.id,
+            messageId: item.message.id,
+            whatsappMessageId: item.message.whatsapp_message_id,
+            direction: item.message.direction,
+            isGroup: item.normalized.isGroup,
+            timestamp: item.message.message_timestamp,
+            data: {
+              customer: item.customer,
+              conversation: item.conversation,
+              message: item.message,
+            },
+            customer: item.customer,
+            conversation: item.conversation,
+            message: item.message,
+          };
+          messageEvents.emit('message:persisted', ssePayload);
+          trackProcessedKey(`${salespersonId}:${item.normalized.messageId}`);
+        }
+
+        if (socket && batchOutcome.pendingMediaDownloads.length > 0) {
+          this._ensureQueuesConfigured();
+          for (const dl of batchOutcome.pendingMediaDownloads) {
+            mediaDownloadQueue.enqueue({
+              priority: 'history',
+              salespersonId,
+              conversationId: dl.conversationId || null,
+              messageId: dl.messageId || null,
+              whatsappMessageId: dl.whatsappMessageId || null,
+              mediaId: dl.targetMediaId,
+              rawMsg: dl.rawMsg,
+              socket,
+              fileName: dl.fileName,
+              mimeType: dl.mimeType,
+              socketGeneration: context.socketGeneration ?? null,
+              isSocketCurrent: context.isSocketCurrent || null,
+            });
+          }
+        }
+
+        // Update progressive sync status (1 query per multi-batch slice, skip redundant mid-call on final slice)
+        if (i + BATCH_SIZE < eligibleNormalized.length) {
+          const snapshotProgress = {
+            ...cum,
+            messagesSaved: cum.messagesSaved + messagesSaved,
+            messagesSkippedDuplicate: cum.messagesSkippedDuplicate + messagesSkippedDuplicate,
+            messagesProcessed: cum.messagesProcessed + processedCount,
+            failedRows: (cum.failedRows || 0) + failedRowsCount,
+            failedBatches: (cum.failedBatches || 0) + failedBatchesCount,
+            totalMessagesInWindow: cum.messagesWithinWindow,
+            syncDays,
+            syncHours,
+            historySyncMode: syncMode,
+            lastSyncAt: new Date().toISOString(),
+            error: failedBatchesCount > 0 ? 'Encountered write failures in history batch' : null,
+            status: 'Synchronizing recent messages',
+          };
+          dbOpCounter.inc();
+          await WhatsAppSessionModel.updateSyncStatus(salespersonId, 'Synchronizing recent messages', snapshotProgress);
+          messageEvents.emit('sync:progress', {
+            type: 'sync_progress',
+            salespersonId,
+            status: 'Synchronizing recent messages',
+            historySyncCompleted: false,
+            progress: snapshotProgress,
+            timestamp: new Date().toISOString(),
+          });
+          if (typeof options.yieldBetweenBatches === 'function') {
+            await options.yieldBetweenBatches();
+          } else {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+        }
+      }
+
+      cum.messagesSaved += messagesSaved;
+      cum.messagesSkippedDuplicate += messagesSkippedDuplicate;
+      cum.messagesProcessed += processedCount;
+      cum.failedRows = (cum.failedRows || 0) + failedRowsCount;
+      cum.failedBatches = (cum.failedBatches || 0) + failedBatchesCount;
+      cum.customersDiscovered = Math.max(cum.customersDiscovered, touchedCustomerIds.size);
+    }
+
+    if (typeof options.checkAborted === 'function' && options.checkAborted()) {
+      return { aborted: true, processedBeforeAbort: processedCount, messagesSaved };
+    }
+
+    if (options.recoveredAttempt && options.recoveredAttempt > 1) {
+      cum.recoveredJobs = (cum.recoveredJobs || 0) + 1;
+    }
+
+    let durableQueueStats = null;
+    let durableMediaStats = null;
+    if (db.getStatus().connected && salespersonId) {
+      durableQueueStats = await HistorySyncJobModel.getQueueStats(salespersonId).catch(() => null);
+      durableMediaStats = await MediaDownloadJobModel.getPendingStats(salespersonId).catch(() => null);
+    }
+
+    const pendingJobsCount = durableQueueStats ? (durableQueueStats.pendingJobs + durableQueueStats.processingJobs + durableQueueStats.retryWaitJobs) : 0;
+    const failedJobsCount = durableQueueStats ? durableQueueStats.failedJobs : 0;
+    const rejectedUnstagedCount = cum.rejectedUnstagedMessages || 0;
+
+    const hasBatchErrors = failedBatchesCount > 0 || failedRowsCount > 0 || failedJobsCount > 0;
+    const hasQueueOverflow = Boolean(options.sessionOverflowed || cum.overflowed || rejectedUnstagedCount > 0);
+    const hasUnfinishedBacklog = pendingJobsCount > 0;
+
+    // 6. Determine honest completion & coverage semantics (Task 9, 14 & 15)
+    const hasExplicitRecentComplete =
+      (syncType === HistorySyncType.RECENT && protocolProgress === 100) ||
+      sessionState.protocolStatus.recentSyncComplete === true;
+    const isStandaloneInvocation = syncType === undefined && protocolProgress === undefined;
+
+    let historySyncCompleted = false;
+    let historyCoverage = 'partial';
+    let finalStatus = 'Synchronization partially completed';
+
+    if (hasBatchErrors) {
+      historySyncCompleted = false;
+      historyCoverage = 'partial';
+      finalStatus = messagesSaved === 0 && failedBatchesCount > 0 ? 'Synchronization failed' : 'Synchronization partially completed';
+    } else if (hasQueueOverflow) {
+      historySyncCompleted = false;
+      historyCoverage = 'partial';
+      finalStatus = 'Synchronization partially completed';
+    } else if (hasUnfinishedBacklog) {
+      historySyncCompleted = false;
+      historyCoverage = 'partial';
+      finalStatus = 'Synchronizing recent messages';
+    } else if (hasExplicitRecentComplete || (isStandaloneInvocation && recentMessages.length > 0)) {
+      historySyncCompleted = true;
+      historyCoverage = cum.messagesWithinWindow > 0 || messagesSaved > 0 ? 'complete' : 'no_recent_messages';
+      finalStatus = 'Synchronization completed';
+    } else if (recentMessages.length === 0) {
+      historySyncCompleted = false;
+      historyCoverage = messagesReceived === 0 ? 'unknown' : 'no_recent_messages';
+      finalStatus = 'No recent messages (partial)';
+    } else {
+      historySyncCompleted = false;
+      historyCoverage = 'partial';
+      finalStatus = 'Syncing recent history (partial)';
+    }
+
+    cum.lastSyncAt = new Date().toISOString();
 
     const finalProgress = {
-      messagesReceived: messages.length,
-      messagesWithinWindow: recentMessages.length,
-      messagesSaved,
-      messagesSkippedDuplicate,
-      messagesOutsideWindow,
-      messagesProcessed: processedCount,
-      customersDiscovered,
-      totalMessagesInWindow: recentMessages.length,
-      startDate,
-      endDate,
+      ...cum,
+      totalMessagesInWindow: cum.messagesWithinWindow,
+      pendingJobs: pendingJobsCount,
+      failedJobs: failedJobsCount,
+      pendingMedia: durableMediaStats ? durableMediaStats.pendingMedia : mediaDownloadQueue.getMetrics().pendingJobs,
       syncDays,
-      lastSyncAt: new Date().toISOString(),
-      error: hasBatchErrors ? 'Partial batch failure during sync' : null,
+      syncHours,
+      historySyncMode: syncMode,
+      batchSize: BATCH_SIZE,
+      historyCoverage,
+      historySyncCompleted,
+      overflow: hasQueueOverflow,
+      droppedMessages: options.sessionDroppedMessages ?? cum.droppedMessages ?? 0,
+      droppedChunks: options.sessionDroppedChunks ?? cum.droppedChunks ?? 0,
+      lastBatch: {
+        syncType: syncType ?? null,
+        protocolProgress: protocolProgress ?? null,
+        messagesReceived,
+        messagesEligible: recentMessages.length,
+        messagesSaved,
+        messagesSkippedDuplicate,
+        failedRows: failedRowsCount,
+        failedBatches: failedBatchesCount,
+        retryCount: totalRetryCount,
+        messagesOutsideWindow,
+        messagesInvalidTimestamp,
+        unsupportedMessagesSkipped,
+        contactsReceived: contactsByJid.size,
+        relevantContactsProcessed,
+        unrelatedContactsSkipped,
+        chatsReceived: chatsByJid.size,
+        relevantChatsProcessed,
+        unrelatedChatsSkipped,
+        identityMappingsProcessed,
+        dbOperations: dbOpCounter.count,
+        sqlBreakdown: totalSqlBreakdown,
+        mediaOperationsAvoided,
+      },
+      error: hasBatchErrors
+        ? `Failed ${failedBatchesCount} batch(es), ${failedRowsCount} row(s)`
+        : hasQueueOverflow
+          ? 'History queue backpressure limit reached (partial sync)'
+          : null,
       status: finalStatus,
     };
 
+    dbOpCounter.inc();
     await WhatsAppSessionModel.updateSyncStatus(salespersonId, finalStatus, finalProgress);
     messageEvents.emit('sync:progress', {
       type: 'sync_progress',
       salespersonId,
       status: finalStatus,
+      historySyncCompleted,
+      historyCoverage,
       progress: finalProgress,
       timestamp: new Date().toISOString(),
     });
 
     console.log(
-      `[WhatsApp Event][${salespersonName}] ${finalStatus}: ${messagesSaved} saved, ${messagesSkippedDuplicate} duplicates skipped, ${messagesOutsideWindow} outside window, ${customersDiscovered} customers within ${syncDays} days.`
+      `[WhatsApp Event][${salespersonName}] ${finalStatus} (${historyCoverage}): ${messagesSaved} saved, ${messagesSkippedDuplicate} dupes skipped, ${failedRowsCount} failed, ${dbOpCounter.count} total SQL round trips.`
     );
+
+    const queueStats = historySyncQueue.getMetrics();
+    const mediaStats = mediaDownloadQueue.getMetrics();
+    activeHistoryQueueDepth = queueStats.pendingChunks + queueStats.activeWorkers;
+
+    perfLogger.logPerf('wa.history.completed', {
+      salespersonId,
+      historySyncMode: syncMode,
+      syncType: syncType ?? null,
+      batchSize: BATCH_SIZE,
+      queueWaitMs: options.queueWaitMs ?? 0,
+      historyProcessingDurationMs: Date.now() - syncStartAt,
+      messagesReceived,
+      messagesEligible: recentMessages.length,
+      messagesWithinWindow: recentMessages.length,
+      messagesSkippedAge: messagesOutsideWindow,
+      messagesOutsideWindow,
+      messagesSkippedInvalidTimestamp: messagesInvalidTimestamp,
+      unsupportedMessagesSkipped,
+      contactsReceived: contactsByJid.size,
+      relevantContactsProcessed,
+      unrelatedContactsSkipped,
+      chatsReceived: chatsByJid.size,
+      relevantChatsProcessed,
+      unrelatedChatsSkipped,
+      identityMappingsProcessed,
+      dbOperations: dbOpCounter.count,
+      totalDbRoundTrips: dbOpCounter.count,
+      ...totalSqlBreakdown,
+      timeToFirstEligibleMessageMs,
+      timeToFirstCommittedMessageMs: timeToFirstEligibleMessageMs,
+      messagesInserted: messagesSaved,
+      rowsInserted: messagesSaved,
+      duplicatesSkipped: messagesSkippedDuplicate,
+      failedRows: failedRowsCount,
+      failedBatches: failedBatchesCount,
+      retryCount: totalRetryCount,
+      historicalMediaOperationsAvoided: mediaOperationsAvoided,
+      customersDiscovered: cum.customersDiscovered,
+      historyCoverage,
+      historySyncCompleted,
+      overflow: hasQueueOverflow,
+      queueDepth: activeHistoryQueueDepth,
+      mediaPendingJobs: mediaStats.pendingJobs,
+      ...getPoolMetrics(),
+    });
+
+    return finalProgress;
+  }
+
+  /**
+   * Executes one bounded historical batch inside a single short PostgreSQL transaction
+   * with bounded retries for transient errors and safe per-row fallback for malformed rows.
+   */
+  static async _persistHistoricalBatchWithRetry(params) {
+    const MAX_TX_RETRIES = 2;
+    const retryDelays = [100, 250];
+    let attempt = 0;
+
+    while (true) {
+      try {
+        const res = await this._runSingleHistoricalBatchTx(params);
+        res.retryCount = attempt;
+        return res;
+      } catch (err) {
+        if (err?.code === 'STALE_JOB_LEASE') {
+          throw err;
+        }
+        const isTransient = db.isTransientTransactionError(err);
+        if (isTransient && attempt < MAX_TX_RETRIES) {
+          attempt++;
+          perfLogger.logPerf('wa.history.batch_retry', {
+            salespersonId: params.salespersonId,
+            attempt,
+            batchSize: params.batch.length,
+            error: err.message,
+          });
+          await new Promise((r) => setTimeout(r, retryDelays[attempt - 1] || 250));
+          continue;
+        }
+
+        // Non-transient error (e.g. malformed row / constraint violation): isolate bad row without losing valid peers
+        if (!isTransient && params.batch.length > 1) {
+          perfLogger.logPerf('wa.history.batch_malformed_isolation', {
+            salespersonId: params.salespersonId,
+            batchSize: params.batch.length,
+            error: err.message,
+          });
+          return this._isolateMalformedBatch(params, attempt);
+        }
+
+        perfLogger.logPerf('wa.history.batch_failed', {
+          salespersonId: params.salespersonId,
+          batchSize: params.batch.length,
+          retryCount: attempt,
+          transient: isTransient,
+          error: err.message,
+        });
+
+        return {
+          insertedRows: [],
+          duplicatesSkipped: 0,
+          failedRows: params.batch.length,
+          batchFailed: true,
+          retryCount: attempt,
+          identityMappingsProcessed: 0,
+          touchedCustomerIds: new Set(),
+          committedEmissions: [],
+          pendingMediaDownloads: [],
+          sqlStats: {
+            customerLookupQueries: 0,
+            customerUpsertQueries: 0,
+            conversationUpsertQueries: 0,
+            messageInsertQueries: 0,
+            mediaMetadataQueries: 0,
+            conversationPreviewUpdateQueries: 0,
+            transactionControlQueries: 2, // BEGIN + ROLLBACK
+            totalDbRoundTrips: 2,
+          },
+        };
+      }
+    }
+  }
+
+  /**
+   * Executes one atomic transaction for a single chunk of <= WA_HISTORY_BATCH_SIZE messages.
+   */
+  static async _runSingleHistoricalBatchTx({
+    salespersonId,
+    context,
+    batch,
+    sessionState,
+    localLidToPn,
+    contactsByJid,
+    contactsByLid,
+    contactsByPhone,
+    chatsByJid,
+    onBeforeBatchTx,
+    onBeforeCommit,
+  }) {
+    const sqlStats = {
+      customerLookupQueries: 0,
+      customerUpsertQueries: 0,
+      conversationUpsertQueries: 0,
+      messageInsertQueries: 0,
+      mediaMetadataQueries: 0,
+      conversationPreviewUpdateQueries: 0,
+      transactionControlQueries: 2, // BEGIN + COMMIT tracked for tx
+      totalDbRoundTrips: 2,
+    };
+
+    const { result: txData, meta: txMeta } = await db.withTransaction(async (rawTxClient) => {
+      const txClient = {
+        query: (sqlText, sqlParams) => {
+          const cat = classifySqlOperation(sqlText);
+          if (cat in sqlStats) sqlStats[cat]++;
+          sqlStats.totalDbRoundTrips++;
+          return rawTxClient.query(sqlText, sqlParams);
+        },
+        onQuery: (sqlText) => {
+          const cat = classifySqlOperation(sqlText);
+          if (cat in sqlStats) sqlStats[cat]++;
+          sqlStats.totalDbRoundTrips++;
+        },
+      };
+
+      if (typeof onBeforeBatchTx === 'function') {
+        await onBeforeBatchTx(rawTxClient);
+      }
+
+      const candidateIds = batch.map((b) => b.normalized.messageId);
+      const existingMsgIds = await MessageModel.findExistingWhatsAppIdsBatch(salespersonId, candidateIds, txClient);
+      const newItems = batch.filter((b) => !existingMsgIds.has(b.normalized.messageId));
+      const preExistingDbDuplicates = batch.length - newItems.length;
+
+      if (newItems.length === 0) {
+        const emptyRes = {
+          insertedRows: [],
+          duplicatesSkipped: preExistingDbDuplicates,
+          identityMappingsProcessed: 0,
+          touchedCustomerIds: new Set(),
+          committedEmissions: [],
+          pendingMediaDownloads: [],
+          uniqueIdentitiesCount: 0,
+        };
+        if (typeof onBeforeCommit === 'function') {
+          await onBeforeCommit(rawTxClient, emptyRes);
+        }
+        return emptyRes;
+      }
+
+      // 1. Resolve any uncached LID -> PN mappings needed by this batch
+      const unresolvedLids = [];
+      const batchLidMappings = [];
+      const batchWaIds = new Set();
+      const batchPhones = new Set();
+
+      for (const { normalized } of newItems) {
+        const rJid = normalized.remoteJid;
+        batchWaIds.add(rJid);
+        if (normalized.customerPhone) batchPhones.add(normalized.customerPhone);
+        if (normalized.isLid) {
+          const cachedPn = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid);
+          if (cachedPn) {
+            const p = extractCleanPhone(cachedPn);
+            if (p) batchPhones.add(p);
+          } else {
+            unresolvedLids.push(rJid);
+          }
+        }
+        const lidFromPn = sessionState.pnToLid.get(rJid);
+        const pnFromLid = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid);
+        if (lidFromPn) batchLidMappings.push({ lid: lidFromPn, pn: rJid });
+        if (pnFromLid) batchLidMappings.push({ lid: rJid, pn: pnFromLid });
+      }
+
+      let dbLidMap = new Map();
+      if (unresolvedLids.length > 0) {
+        dbLidMap = await CustomerModel.findPhoneJidsByLidsBatch(salespersonId, unresolvedLids, txClient);
+        for (const [l, p] of dbLidMap.entries()) {
+          boundedMapSet(sessionState.lidToPn, l, p);
+          const cp = extractCleanPhone(p);
+          if (cp) batchPhones.add(cp);
+        }
+      }
+
+      let identityMappingsProcessed = 0;
+      if (batchLidMappings.length > 0) {
+        identityMappingsProcessed = await CustomerModel.storeLidMappingsBatch(salespersonId, batchLidMappings, txClient);
+      }
+
+      // 2. Lookup existing customers cleanly by whatsapp_id, lid_jid, or phone_number
+      const existingIdentities = await CustomerModel.findByIdentitiesBatch(
+        salespersonId,
+        {
+          whatsappIds: Array.from(batchWaIds),
+          lidJids: Array.from(batchWaIds).filter((j) => j.endsWith('@lid')),
+          phoneNumbers: Array.from(batchPhones),
+        },
+        txClient
+      );
+
+      // 3. Prepare deduplicated customer upsert payloads preserving real names & group subjects
+      const customerUpsertList = [];
+      const seenCustWa = new Set();
+      for (const { normalized, rawMsg } of newItems) {
+        const rJid = normalized.remoteJid;
+        if (seenCustWa.has(rJid)) continue;
+        seenCustWa.add(rJid);
+
+        const existingCust = existingIdentities.byWhatsappId.get(rJid) || existingIdentities.byLidJid.get(rJid);
+        let resolvedPhone = normalized.customerPhone;
+        if (normalized.isLid && !resolvedPhone) {
+          const mappedPn = localLidToPn.get(rJid) || sessionState.lidToPn.get(rJid) || dbLidMap.get(rJid);
+          if (mappedPn) resolvedPhone = extractCleanPhone(mappedPn);
+        }
+
+        const cHint =
+          contactsByJid.get(rJid) ||
+          contactsByLid.get(rJid) ||
+          (resolvedPhone ? contactsByPhone.get(resolvedPhone) : null) ||
+          sessionState.contactsByJid.get(rJid);
+        const chHint = chatsByJid.get(rJid) || sessionState.chatsByJid.get(rJid);
+
+        let groupSubject = null;
+        let displayName = null;
+        if (normalized.isGroup) {
+          groupSubject = chHint?.groupSubject || groupSubjectCache.get(rJid) || existingCust?.group_subject || null;
+          displayName = groupSubject || cHint?.displayName || existingCust?.display_name || null;
+        } else {
+          const msgPush = !normalized.isFromMe ? (normalized.pushName || rawMsg?.pushName) : null;
+          const phonePeer = resolvedPhone ? existingIdentities.byPhone.get(resolvedPhone) : null;
+          const candidateName = msgPush || cHint?.displayName || chHint?.displayName || phonePeer?.display_name || null;
+          displayName = CustomerModel.sanitizeDisplayName(candidateName, resolvedPhone, rJid);
+        }
+
+        customerUpsertList.push({
+          whatsappId: rJid,
+          phoneNumber: resolvedPhone,
+          displayName,
+          contactType: normalized.isGroup ? 'group' : 'individual',
+          groupSubject,
+          lidJid: normalized.isLid ? rJid : (cHint?.lidJid || existingCust?.lid_jid || null),
+        });
+      }
+
+      const upsertedCustomers = await CustomerModel.upsertBatch(salespersonId, customerUpsertList, txClient);
+      const customerByWaId = new Map();
+      const customerIds = [];
+      const touchedCustomerIds = new Set();
+      for (const c of upsertedCustomers) {
+        customerByWaId.set(c.whatsapp_id, c);
+        customerIds.push(c.id);
+        touchedCustomerIds.add(c.id);
+      }
+
+      // 4. Bulk findOrCreate conversations for unique customers in batch
+      const convByCustomerId = await ConversationModel.findOrCreateBatch(salespersonId, customerIds, txClient);
+
+      // 5. Bulk insert media metadata ONLY for newly inserted messages carrying media (no downloads inside tx!)
+      const mediaDescriptors = [];
+      const mediaTargetMeta = [];
+      const mediaIdByMsgId = new Map();
+
+      for (const { normalized, rawMsg } of newItems) {
+        const desc = buildMediaDescriptor(rawMsg, normalized.messageId);
+        if (desc) {
+          mediaDescriptors.push(desc);
+          mediaTargetMeta.push({ messageId: normalized.messageId, rawMsg, desc });
+        }
+      }
+
+      if (mediaDescriptors.length > 0) {
+        const mediaRows = await MediaModel.createBatch(mediaDescriptors, txClient);
+        for (let idx = 0; idx < mediaTargetMeta.length; idx++) {
+          const rec = mediaRows[idx];
+          if (rec?.id) {
+            mediaIdByMsgId.set(mediaTargetMeta[idx].messageId, {
+              mediaId: rec.id,
+              rawMsg: mediaTargetMeta[idx].rawMsg,
+              fileName: mediaTargetMeta[idx].desc.fileName,
+              mimeType: mediaTargetMeta[idx].desc.mimeType,
+              canDownloadRealMedia: mediaTargetMeta[idx].desc.canDownloadRealMedia,
+            });
+          }
+        }
+      }
+
+      // 6. Bulk insert messages inside same tx
+      const msgInsertPayloads = [];
+      const metaByWaMsgId = new Map();
+
+      for (const { normalized } of newItems) {
+        const cust = customerByWaId.get(normalized.remoteJid);
+        const conv = cust ? convByCustomerId.get(cust.id) : null;
+        if (!cust || !conv) continue;
+
+        const mediaInfo = mediaIdByMsgId.get(normalized.messageId);
+        msgInsertPayloads.push({
+          conversationId: conv.id,
+          customerId: cust.id,
+          whatsappMessageId: normalized.messageId,
+          direction: normalized.direction,
+          messageType: normalized.messageType,
+          messageText: normalized.text,
+          mediaId: mediaInfo?.mediaId || null,
+          participantJid: normalized.participantJid,
+          participantName: normalized.participantName,
+          messageTimestamp: normalized.timestamp,
+        });
+        metaByWaMsgId.set(normalized.messageId, { normalized, customer: cust, conversation: conv, mediaInfo });
+      }
+
+      const insertOutcome = await MessageModel.createBatch(salespersonId, msgInsertPayloads, txClient);
+
+      // 7. Conditional bulk update of conversation previews strictly for newly inserted messages
+      if (insertOutcome.insertedRows.length > 0) {
+        const previewUpdates = insertOutcome.insertedRows.map((row) => {
+          const preview =
+            row.message_text && String(row.message_text).trim()
+              ? String(row.message_text).trim().substring(0, 150)
+              : `[${row.message_type}]`;
+          return {
+            conversationId: row.conversation_id,
+            lastMessageAt: row.message_timestamp,
+            lastMessagePreview: preview,
+          };
+        });
+        const updatedConvs = await ConversationModel.updateLastMessageBatch(previewUpdates, txClient);
+        for (const uc of updatedConvs) {
+          convByCustomerId.set(uc.customer_id, uc);
+        }
+      }
+
+      // Prepare post-commit emissions & background media downloads
+      const committedEmissions = [];
+      const pendingMediaDownloads = [];
+      for (const row of insertOutcome.insertedRows) {
+        const meta = metaByWaMsgId.get(row.whatsapp_message_id);
+        if (!meta) continue;
+        const latestConv = convByCustomerId.get(row.customer_id) || meta.conversation;
+        committedEmissions.push({
+          normalized: meta.normalized,
+          customer: meta.customer,
+          conversation: latestConv,
+          message: row,
+        });
+        if (meta.mediaInfo?.canDownloadRealMedia && row.media_id) {
+          pendingMediaDownloads.push({
+            conversationId: latestConv?.id || row.conversation_id || null,
+            messageId: row.id || null,
+            whatsappMessageId: row.whatsapp_message_id || null,
+            targetMediaId: row.media_id,
+            rawMsg: meta.mediaInfo.rawMsg,
+            fileName: meta.mediaInfo.fileName,
+            mimeType: meta.mediaInfo.mimeType,
+          });
+        }
+      }
+
+      if (pendingMediaDownloads.length > 0 && db.getStatus().connected) {
+        await MediaDownloadJobModel.upsertJobsBatch(
+          pendingMediaDownloads.map((dl) => ({
+            mediaId: dl.targetMediaId,
+            salespersonId,
+            conversationId: dl.conversationId,
+            messageId: dl.messageId,
+            whatsappMessageId: dl.whatsappMessageId,
+            accountEpoch: Number(context?.accountEpoch || 1),
+            pairedJid: context?.pairedJid || null,
+            priority: 'history',
+            fileName: dl.fileName,
+            mimeType: dl.mimeType,
+            rawMsg: dl.rawMsg,
+          })),
+          rawTxClient
+        );
+      }
+
+      const txOutcome = {
+        insertedRows: insertOutcome.insertedRows,
+        duplicatesSkipped: preExistingDbDuplicates + insertOutcome.duplicatesSkipped,
+        identityMappingsProcessed,
+        touchedCustomerIds,
+        committedEmissions,
+        pendingMediaDownloads,
+        uniqueIdentitiesCount: customerUpsertList.length,
+      };
+
+      if (typeof onBeforeCommit === 'function') {
+        await onBeforeCommit(rawTxClient, txOutcome);
+      }
+
+      return txOutcome;
+    });
+
+    perfLogger.logPerf('wa.history.batch_committed', {
+      salespersonId,
+      batchSize: batch.length,
+      uniqueIdentities: txData.uniqueIdentitiesCount,
+      poolAcquireDurationMs: txMeta.poolAcquireDurationMs,
+      transactionDurationMs: txMeta.transactionDurationMs,
+      rowsInserted: txData.insertedRows.length,
+      duplicatesSkipped: txData.duplicatesSkipped,
+      failedRows: 0,
+      ...sqlStats,
+    });
+
+    return {
+      ...txData,
+      failedRows: 0,
+      batchFailed: false,
+      retryCount: 0,
+      sqlStats,
+    };
+  }
+
+  /**
+   * Safe per-record isolation fallback ONLY when a batch fails due to a non-transient error (e.g., 1 malformed message).
+   */
+  static async _isolateMalformedBatch(params, retryCount) {
+    const agg = {
+      insertedRows: [],
+      duplicatesSkipped: 0,
+      failedRows: 0,
+      batchFailed: false,
+      retryCount,
+      identityMappingsProcessed: 0,
+      touchedCustomerIds: new Set(),
+      committedEmissions: [],
+      pendingMediaDownloads: [],
+      sqlStats: {
+        customerLookupQueries: 0,
+        customerUpsertQueries: 0,
+        conversationUpsertQueries: 0,
+        messageInsertQueries: 0,
+        mediaMetadataQueries: 0,
+        conversationPreviewUpdateQueries: 0,
+        transactionControlQueries: 0,
+        totalDbRoundTrips: 0,
+      },
+    };
+
+    for (const singleItem of params.batch) {
+      try {
+        const res = await this._runSingleHistoricalBatchTx({ ...params, batch: [singleItem] });
+        agg.insertedRows.push(...res.insertedRows);
+        agg.duplicatesSkipped += res.duplicatesSkipped;
+        agg.identityMappingsProcessed += res.identityMappingsProcessed;
+        for (const id of res.touchedCustomerIds) agg.touchedCustomerIds.add(id);
+        agg.committedEmissions.push(...res.committedEmissions);
+        agg.pendingMediaDownloads.push(...res.pendingMediaDownloads);
+        for (const k of Object.keys(agg.sqlStats)) agg.sqlStats[k] += res.sqlStats[k];
+      } catch (rowErr) {
+        agg.failedRows++;
+        console.error(`[MessageHandler] Isolated malformed historical message ${singleItem?.normalized?.messageId}:`, rowErr.message);
+      }
+    }
+
+    if (agg.failedRows === params.batch.length && agg.insertedRows.length === 0) {
+      agg.batchFailed = true;
+    }
+    return agg;
   }
 
   /**
@@ -1102,6 +2810,26 @@ class MessageHandler {
    */
   static getEventBus() {
     return messageEvents;
+  }
+
+  static parseHistoricalTimestampMs(rawTs, options) {
+    return parseHistoricalTimestampMs(rawTs, options);
+  }
+
+  static extractTimestampMs(rawTs, options) {
+    return extractTimestampMs(rawTs, options);
+  }
+
+  static getHistorySyncHours() {
+    return getHistorySyncHours();
+  }
+
+  static getHistorySyncMode() {
+    return getHistorySyncMode();
+  }
+
+  static getHistoryBatchSize() {
+    return getHistoryBatchSize();
   }
 }
 

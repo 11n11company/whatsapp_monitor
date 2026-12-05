@@ -164,6 +164,9 @@ async function runTests() {
 
     // 5. DB-backed encrypted Baileys auth state across disk wipe
     console.log('\n--- 5. DB-Backed Baileys Auth State Survival ---');
+    // Clean any orphaned synthetic test row left by interrupted prior runs
+    await db.query(`DELETE FROM whatsapp_auth_keys WHERE salesperson_id IN (SELECT id FROM salespersons WHERE phone_number = '+15559990001');`);
+    await db.query(`DELETE FROM salespersons WHERE phone_number = '+15559990001';`);
     await db.query(
       `INSERT INTO salespersons (id, name, phone_number, is_active, connection_status)
        VALUES ($1, $2, $3, true, 'Connected')

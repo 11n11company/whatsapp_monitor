@@ -7,6 +7,7 @@ if (typeof dns.setDefaultResultOrder === 'function') {
 const { Pool } = require('pg');
 const config = require('./env');
 const bcrypt = require('bcryptjs');
+const perfLogger = require('../utils/perfLogger');
 
 let pool = null;
 let isConnected = false;
@@ -30,6 +31,14 @@ function isConnectionError(err) {
   return /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ECONNRESET|tenant\/user|Connection terminated|timeout expired/i.test(
     msg
   );
+}
+
+// Detect transient transaction/lock/serialization errors safe to retry idempotently
+function isTransientTransactionError(err) {
+  if (!err) return false;
+  if (isConnectionError(err)) return true;
+  const code = String(err.code || '');
+  return ['40P01', '40001', '55P03', '53300'].includes(code);
 }
 
 // Build PostgreSQL connection pool configuration
@@ -120,17 +129,17 @@ async function testConnection() {
   }
 }
 
-// Standard parameterized query wrapper
-async function query(text, params = []) {
-  if (!isConnected && pool) {
+// Standard parameterized query wrapper (uses checked-out transaction client when provided)
+async function query(text, params = [], client = null) {
+  if (!isConnected && pool && !client) {
     const now = Date.now();
     // Throttled on-demand reconnect attempt every 5 seconds
     if (now - lastReconnectAttempt > 5000) {
       lastReconnectAttempt = now;
       try {
-        const client = await pool.connect();
-        const testRes = await client.query('SELECT 1');
-        client.release();
+        const probeClient = await pool.connect();
+        const testRes = await probeClient.query('SELECT 1');
+        probeClient.release();
         if (testRes) {
           isConnected = true;
           dbError = null;
@@ -145,8 +154,10 @@ async function query(text, params = []) {
   if (isConnected) {
     const start = Date.now();
     try {
-      const res = await pool.query(text, params);
+      const executor = client || pool;
+      const res = await executor.query(text, params);
       const duration = Date.now() - start;
+      perfLogger.logDbQuery(duration, text);
       return res;
     } catch (err) {
       const sanitized = sanitizeError(err.message);
@@ -165,7 +176,15 @@ async function query(text, params = []) {
     throw new Error(`Database unavailable in production mode. Fallback storage is strictly prohibited. Error: ${dbError || 'Not connected'}`);
   }
   await initMockStore();
-  const normalized = text.toLowerCase().replace(/\s+/g, ' ');
+  const normalized = text.toLowerCase().replace(/\s+/g, ' ').trim();
+
+  // Transaction control statements in dev/test fallback mode
+  if (normalized === 'begin' || normalized === 'commit' || normalized === 'rollback') {
+    return { rows: [], rowCount: 0 };
+  }
+  if (client && typeof client.onQuery === 'function') {
+    client.onQuery(text);
+  }
 
   // ==========================================
   // ADMIN USERS QUERIES (Phase 1)
@@ -401,6 +420,69 @@ async function query(text, params = []) {
     return { rows: list, rowCount: list.length };
   }
 
+  // Sessions: Bump account epoch
+  if (normalized.includes('insert into whatsapp_sessions') && normalized.includes('account_epoch = coalesce(whatsapp_sessions.account_epoch, 1) + 1')) {
+    const [salespersonId, pairedJid, clearPaired] = params;
+    const now = new Date().toISOString();
+    const existingIdx = mockStore.whatsappSessions.findIndex(s => s.salesperson_id === salespersonId);
+    if (existingIdx !== -1) {
+      const ex = mockStore.whatsappSessions[existingIdx];
+      ex.account_epoch = Number(ex.account_epoch || 1) + 1;
+      if (clearPaired) ex.paired_jid = null;
+      else if (pairedJid !== null && pairedJid !== undefined) ex.paired_jid = pairedJid;
+      ex.updated_at = now;
+      return { rows: [{ account_epoch: ex.account_epoch, paired_jid: ex.paired_jid || null }], rowCount: 1 };
+    }
+    const created = {
+      id: crypto.randomUUID(),
+      salesperson_id: salespersonId,
+      status: 'Initializing',
+      provider: 'baileys',
+      is_demo: false,
+      account_epoch: 2,
+      paired_jid: clearPaired ? null : (pairedJid || null),
+      sync_status: 'Waiting for device pairing',
+      sync_progress: { messagesProcessed: 0, customersDiscovered: 0, startDate: null, endDate: null, lastSyncAt: null, error: null },
+      created_at: now,
+      updated_at: now,
+    };
+    mockStore.whatsappSessions.push(created);
+    return { rows: [{ account_epoch: created.account_epoch, paired_jid: created.paired_jid }], rowCount: 1 };
+  }
+
+  // Sessions: Acquire single-worker lease
+  if (normalized.includes('insert into whatsapp_sessions') && normalized.includes('owner_lease_expires_at = excluded.owner_lease_expires_at')) {
+    const [salespersonId, ownerId, leaseMs] = params;
+    const nowMs = Date.now();
+    const expIso = new Date(nowMs + Number(leaseMs || 45000)).toISOString();
+    const existingIdx = mockStore.whatsappSessions.findIndex(s => s.salesperson_id === salespersonId);
+    if (existingIdx !== -1) {
+      const ex = mockStore.whatsappSessions[existingIdx];
+      const exExp = ex.owner_lease_expires_at ? new Date(ex.owner_lease_expires_at).getTime() : 0;
+      if (ex.owner_instance_id && ex.owner_instance_id !== ownerId && exExp >= nowMs) {
+        return { rows: [], rowCount: 0 };
+      }
+      ex.owner_instance_id = ownerId;
+      ex.owner_lease_expires_at = expIso;
+      return { rows: [{ ...ex, account_epoch: ex.account_epoch || 1 }], rowCount: 1 };
+    }
+    const created = {
+      id: crypto.randomUUID(),
+      salesperson_id: salespersonId,
+      status: 'Initializing',
+      provider: 'baileys',
+      is_demo: false,
+      account_epoch: 1,
+      paired_jid: null,
+      owner_instance_id: ownerId,
+      owner_lease_expires_at: expIso,
+      created_at: new Date(nowMs).toISOString(),
+      updated_at: new Date(nowMs).toISOString(),
+    };
+    mockStore.whatsappSessions.push(created);
+    return { rows: [created], rowCount: 1 };
+  }
+
   // Sessions: Upsert session
   if (normalized.includes('insert into whatsapp_sessions')) {
     const [
@@ -416,6 +498,8 @@ async function query(text, params = []) {
       metadataStr,
       syncStatus,
       syncProgressStr,
+      accountEpoch,
+      pairedJid,
     ] = params;
 
     let metadata = {};
@@ -527,8 +611,83 @@ async function query(text, params = []) {
   }
 
   // ==========================================
-  // CUSTOMERS QUERIES (Phase 5)
+  // CUSTOMERS QUERIES (Phase 5 & Phase 4 Bulk)
   // ==========================================
+
+  // Customers: Bulk UNNEST upsert
+  if (normalized.includes('insert into customers') && normalized.includes('unnest(')) {
+    const [salespersonId, whatsappIds, phoneNumbers, displayNames, contactTypes, groupSubjects, lidJids, profilePictureUrls] = params;
+    const now = new Date().toISOString();
+    const rows = [];
+    for (let i = 0; i < whatsappIds.length; i++) {
+      const whatsappId = whatsappIds[i];
+      const phoneNumber = phoneNumbers[i];
+      const displayName = displayNames[i];
+      const contactType = contactTypes[i];
+      const groupSubject = groupSubjects[i];
+      const lidJid = lidJids[i];
+      const profilePictureUrl = profilePictureUrls[i];
+      const existing = mockStore.customers.find(
+        c => c.salesperson_id === salespersonId && c.whatsapp_id === whatsappId
+      );
+      if (existing) {
+        if (displayName && displayName.trim() !== '' && !displayName.includes('@') && displayName !== existing.phone_number) {
+          existing.display_name = displayName;
+        }
+        if (groupSubject) existing.group_subject = groupSubject;
+        if (contactType) existing.contact_type = contactType;
+        if (lidJid) existing.lid_jid = lidJid;
+        if (phoneNumber && existing.contact_type !== 'group') existing.phone_number = phoneNumber;
+        if (profilePictureUrl) existing.profile_picture_url = profilePictureUrl;
+        existing.last_contact_update = now;
+        existing.updated_at = now;
+        rows.push({ ...existing });
+      } else {
+        const isGroup = (whatsappId && whatsappId.endsWith('@g.us')) || contactType === 'group';
+        const newCustomer = {
+          id: crypto.randomUUID(),
+          salesperson_id: salespersonId,
+          whatsapp_id: whatsappId,
+          phone_number: isGroup ? null : (phoneNumber || null),
+          display_name: displayName || null,
+          contact_type: isGroup ? 'group' : (contactType || 'individual'),
+          group_subject: groupSubject || null,
+          lid_jid: lidJid || null,
+          profile_picture_url: profilePictureUrl || null,
+          last_contact_update: now,
+          created_at: now,
+          updated_at: now,
+        };
+        mockStore.customers.push(newCustomer);
+        rows.push({ ...newCustomer });
+      }
+    }
+    return { rows, rowCount: rows.length };
+  }
+
+  // Customers: Bulk display name update by phone
+  if (normalized.includes('update customers') && normalized.includes('from unnest(') && normalized.includes('set display_name')) {
+    const [salespersonId, phoneNumbers, displayNames] = params;
+    const updatedRows = [];
+    const now = new Date().toISOString();
+    for (let i = 0; i < phoneNumbers.length; i++) {
+      const pn = phoneNumbers[i];
+      const dn = displayNames[i];
+      for (const c of mockStore.customers) {
+        if (
+          c.salesperson_id === salespersonId &&
+          c.phone_number === pn &&
+          (!c.display_name || c.display_name === '' || c.display_name === c.phone_number || c.display_name.includes('@'))
+        ) {
+          c.display_name = dn;
+          c.last_contact_update = now;
+          c.updated_at = now;
+          updatedRows.push({ ...c });
+        }
+      }
+    }
+    return { rows: updatedRows, rowCount: updatedRows.length };
+  }
 
   // Customers: Upsert customer
   if (normalized.includes('insert into customers')) {
@@ -607,6 +766,58 @@ async function query(text, params = []) {
       return { rows: [{ ...found }], rowCount: 1 };
     }
     return { rows: [], rowCount: 0 };
+  }
+
+  // LID Mappings: Bulk UNNEST upsert
+  if (normalized.includes('insert into lid_mappings') && normalized.includes('unnest(')) {
+    const [salespersonId, lidJids, phoneJids] = params;
+    const now = new Date().toISOString();
+    for (let i = 0; i < lidJids.length; i++) {
+      const lidJid = lidJids[i];
+      const phoneJid = phoneJids[i];
+      const existing = mockStore.lidMappings.find(m => m.salesperson_id === salespersonId && m.lid_jid === lidJid);
+      if (existing) {
+        existing.phone_jid = phoneJid;
+        existing.updated_at = now;
+      } else {
+        mockStore.lidMappings.push({
+          salesperson_id: salespersonId,
+          lid_jid: lidJid,
+          phone_jid: phoneJid,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+    }
+    return { rows: [], rowCount: lidJids.length };
+  }
+
+  // LID Mappings: Bulk ANY lookup
+  if (normalized.includes('from lid_mappings') && normalized.includes('lid_jid = any($2')) {
+    const [salespersonId, lidJids] = params;
+    const lidSet = new Set(lidJids || []);
+    const rows = mockStore.lidMappings
+      .filter(m => m.salesperson_id === salespersonId && lidSet.has(m.lid_jid))
+      .map(m => ({ lid_jid: m.lid_jid, phone_jid: m.phone_jid }));
+    return { rows, rowCount: rows.length };
+  }
+
+  // Customers: Bulk identity ANY lookup
+  if (normalized.includes('from customers') && normalized.includes('salesperson_id = $1') && normalized.includes('= any(')) {
+    const [salespersonId, waIds, lidJids, phoneNumbers] = params;
+    const waSet = new Set(waIds || []);
+    const lidSet = new Set(lidJids || []);
+    const pnSet = new Set(phoneNumbers || []);
+    const rows = mockStore.customers
+      .filter(c =>
+        c.salesperson_id === salespersonId &&
+        (waSet.has(c.whatsapp_id) ||
+          (c.lid_jid && lidSet.has(c.lid_jid)) ||
+          (c.lid_jid && waSet.has(c.lid_jid)) ||
+          (c.phone_number && pnSet.has(c.phone_number)))
+      )
+      .map(c => ({ ...c }));
+    return { rows, rowCount: rows.length };
   }
 
   // LID Mappings: Insert or update
@@ -756,6 +967,60 @@ async function query(text, params = []) {
   // CONVERSATIONS QUERIES (Phase 5)
   // ==========================================
 
+  // Conversations: Bulk UNNEST findOrCreate
+  if (normalized.includes('insert into conversations') && normalized.includes('unnest(')) {
+    const [salespersonId, customerIds] = params;
+    const now = new Date().toISOString();
+    const rows = [];
+    for (const customerId of customerIds) {
+      const existing = mockStore.conversations.find(
+        cv => cv.salesperson_id === salespersonId && cv.customer_id === customerId
+      );
+      if (existing) {
+        existing.updated_at = now;
+        rows.push({ ...existing });
+      } else {
+        const newConv = {
+          id: crypto.randomUUID(),
+          salesperson_id: salespersonId,
+          customer_id: customerId,
+          last_message_at: null,
+          last_message_preview: null,
+          created_at: now,
+          updated_at: now,
+        };
+        mockStore.conversations.push(newConv);
+        rows.push({ ...newConv });
+      }
+    }
+    return { rows, rowCount: rows.length };
+  }
+
+  // Conversations: Bulk UNNEST updateLastMessage (matches PostgreSQL last_message_at <= v.last_message_at)
+  if (normalized.includes('update conversations') && normalized.includes('from unnest(') && normalized.includes('last_message_at')) {
+    const [ids, timestamps, previews] = params;
+    const updatedRows = [];
+    const now = new Date().toISOString();
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const lastMessageAt = timestamps[i];
+      const lastMessagePreview = previews[i];
+      const conv = mockStore.conversations.find(cv => cv.id === id);
+      if (conv) {
+        const incomingTs = new Date(lastMessageAt).getTime();
+        const existingTs = conv.last_message_at ? new Date(conv.last_message_at).getTime() : null;
+        if (existingTs !== null && Number.isFinite(incomingTs) && existingTs > incomingTs) {
+          continue;
+        }
+        conv.last_message_at = lastMessageAt;
+        conv.last_message_preview = lastMessagePreview;
+        conv.updated_at = now;
+        updatedRows.push({ ...conv });
+      }
+    }
+    return { rows: updatedRows, rowCount: updatedRows.length };
+  }
+
   // Conversations: Upsert (findOrCreate)
   if (normalized.includes('insert into conversations')) {
     const [salespersonId, customerId] = params;
@@ -819,11 +1084,16 @@ async function query(text, params = []) {
     return { rows: mapped, rowCount: mapped.length };
   }
 
-  // Conversations: Update last message
+  // Conversations: Update last message (matches PostgreSQL last_message_at <= $1 guard)
   if (normalized.includes('update conversations') && normalized.includes('set last_message_at = $1')) {
     const [lastMessageAt, lastMessagePreview, id] = params;
     const conv = mockStore.conversations.find(cv => cv.id === id);
     if (conv) {
+      const incomingTs = new Date(lastMessageAt).getTime();
+      const existingTs = conv.last_message_at ? new Date(conv.last_message_at).getTime() : null;
+      if (existingTs !== null && Number.isFinite(incomingTs) && existingTs > incomingTs) {
+        return { rows: [], rowCount: 0 };
+      }
       conv.last_message_at = lastMessageAt;
       conv.last_message_preview = lastMessagePreview;
       conv.updated_at = new Date().toISOString();
@@ -840,6 +1110,62 @@ async function query(text, params = []) {
   // ==========================================
   // MESSAGES QUERIES (Phase 5)
   // ==========================================
+
+  // Messages: Bulk UNNEST insert (with ON CONFLICT DO NOTHING)
+  if (normalized.includes('insert into messages') && normalized.includes('unnest(')) {
+    const [
+      salespersonId,
+      conversationIds,
+      customerIds,
+      whatsappMessageIds,
+      directions,
+      messageTypes,
+      messageTexts,
+      mediaIds,
+      participantJids,
+      participantNames,
+      messageTimestamps,
+    ] = params;
+    const insertedRows = [];
+    const now = new Date().toISOString();
+    for (let i = 0; i < whatsappMessageIds.length; i++) {
+      const whatsappMessageId = whatsappMessageIds[i];
+      const existing = mockStore.messages.find(
+        m => m.salesperson_id === salespersonId && m.whatsapp_message_id === whatsappMessageId
+      );
+      if (existing) continue;
+
+      const tsRaw = messageTimestamps[i];
+      const newMsg = {
+        id: crypto.randomUUID(),
+        conversation_id: conversationIds[i],
+        salesperson_id: salespersonId,
+        customer_id: customerIds[i],
+        whatsapp_message_id: whatsappMessageId,
+        direction: directions[i],
+        message_type: messageTypes[i] || 'text',
+        message_text: messageTexts[i] || null,
+        media_id: mediaIds[i] || null,
+        participant_jid: participantJids[i] || null,
+        participant_name: participantNames[i] || null,
+        message_timestamp: typeof tsRaw === 'string' ? tsRaw : new Date(tsRaw).toISOString(),
+        created_at: now,
+      };
+      mockStore.messages.push(newMsg);
+      insertedRows.push({ ...newMsg });
+    }
+    return { rows: insertedRows, rowCount: insertedRows.length };
+  }
+
+  // Messages: Bulk existing WhatsApp ID lookup
+  if (normalized.includes('from messages') && normalized.includes('whatsapp_message_id = any($2')) {
+    const [salespersonId, waMsgIds] = params;
+    const idSet = new Set(waMsgIds || []);
+    const rows = mockStore.messages
+      .filter(m => m.salesperson_id === salespersonId && idSet.has(m.whatsapp_message_id))
+      .map(m => ({ whatsapp_message_id: m.whatsapp_message_id }));
+    return { rows, rowCount: rows.length };
+  }
 
   // Messages: Insert message (with ON CONFLICT DO NOTHING)
   if (normalized.includes('insert into messages')) {
@@ -958,24 +1284,107 @@ async function query(text, params = []) {
   // WHATSAPP AUTH KEYS QUERIES
   // ==========================================
   if (normalized.includes('whatsapp_auth_keys')) {
+    if (normalized.includes('max(account_epoch)')) {
+      const [salespersonId] = params;
+      const list = mockStore.whatsappAuthKeys.filter(k => k.salesperson_id === salespersonId);
+      const maxEpoch = list.reduce((mx, k) => Math.max(mx, Number(k.account_epoch || 1)), 1);
+      const maxRev = list.reduce((mx, k) => Math.max(mx, Number(k.revision || 1)), 0);
+      const hasCreds = list.some(k => k.key_name === 'creds');
+      return { rows: [{ max_account_epoch: maxEpoch, max_revision: maxRev, has_creds: hasCreds }], rowCount: 1 };
+    }
+    if (normalized.includes('insert into whatsapp_auth_keys') && normalized.includes('from unnest($2')) {
+      const [salespersonId, keyNames, payloads, epochParam, revParam, writerParam] = params;
+      const now = new Date().toISOString();
+      const len = Array.isArray(keyNames) ? keyNames.length : 0;
+      const upsertedRows = [];
+      for (let i = 0; i < len; i++) {
+        const kName = keyNames[i];
+        const kPayload = payloads[i];
+        if (!kName || !kPayload) continue;
+        const idx = mockStore.whatsappAuthKeys.findIndex(
+          k => k.salesperson_id === salespersonId && k.key_name === kName
+        );
+        const targetEpoch = epochParam !== undefined ? Number(epochParam) : null;
+        const targetRev = revParam !== undefined ? Number(revParam) : null;
+        if (idx !== -1) {
+          const curE = Number(mockStore.whatsappAuthKeys[idx].account_epoch || 1);
+          const curR = Number(mockStore.whatsappAuthKeys[idx].revision || 1);
+          if (targetEpoch !== null && targetRev !== null) {
+            if (!(curE < targetEpoch || (curE === targetEpoch && curR < targetRev))) {
+              continue;
+            }
+          }
+          mockStore.whatsappAuthKeys[idx].encrypted_payload = kPayload;
+          mockStore.whatsappAuthKeys[idx].account_epoch = targetEpoch ?? curE;
+          mockStore.whatsappAuthKeys[idx].revision = targetRev ?? (curR + 1);
+          mockStore.whatsappAuthKeys[idx].writer_id = writerParam ?? null;
+          mockStore.whatsappAuthKeys[idx].updated_at = now;
+        } else {
+          mockStore.whatsappAuthKeys.push({
+            salesperson_id: salespersonId,
+            key_name: kName,
+            encrypted_payload: kPayload,
+            account_epoch: targetEpoch ?? 1,
+            revision: targetRev ?? 1,
+            writer_id: writerParam ?? null,
+            updated_at: now,
+          });
+        }
+        upsertedRows.push({ key_name: kName });
+      }
+      return { rows: upsertedRows, rowCount: upsertedRows.length };
+    }
     if (normalized.includes('insert into whatsapp_auth_keys')) {
-      const [salespersonId, keyName, encryptedPayload] = params;
+      const [salespersonId, keyName, encryptedPayload, epochParam, revParam, writerParam] = params;
       const now = new Date().toISOString();
       const idx = mockStore.whatsappAuthKeys.findIndex(
         k => k.salesperson_id === salespersonId && k.key_name === keyName
       );
+      const targetEpoch = epochParam !== undefined ? Number(epochParam) : null;
+      const targetRev = revParam !== undefined ? Number(revParam) : null;
       if (idx !== -1) {
+        const curE = Number(mockStore.whatsappAuthKeys[idx].account_epoch || 1);
+        const curR = Number(mockStore.whatsappAuthKeys[idx].revision || 1);
+        if (targetEpoch !== null && targetRev !== null) {
+          if (!(curE < targetEpoch || (curE === targetEpoch && curR < targetRev))) {
+            return { rows: [], rowCount: 0 };
+          }
+        }
         mockStore.whatsappAuthKeys[idx].encrypted_payload = encryptedPayload;
+        mockStore.whatsappAuthKeys[idx].account_epoch = targetEpoch ?? curE;
+        mockStore.whatsappAuthKeys[idx].revision = targetRev ?? (curR + 1);
+        mockStore.whatsappAuthKeys[idx].writer_id = writerParam ?? null;
         mockStore.whatsappAuthKeys[idx].updated_at = now;
       } else {
         mockStore.whatsappAuthKeys.push({
           salesperson_id: salespersonId,
           key_name: keyName,
           encrypted_payload: encryptedPayload,
+          account_epoch: targetEpoch ?? 1,
+          revision: targetRev ?? 1,
+          writer_id: writerParam ?? null,
           updated_at: now,
         });
       }
-      return { rows: [], rowCount: 1 };
+      const saved = mockStore.whatsappAuthKeys.find(k => k.salesperson_id === salespersonId && k.key_name === keyName);
+      return { rows: saved ? [{ ...saved }] : [], rowCount: 1 };
+    }
+    if (normalized.includes('delete from whatsapp_auth_keys') && normalized.includes('key_name = any($2')) {
+      const [salespersonId, keyNames, epochParam, revParam] = params;
+      const delSet = new Set(Array.isArray(keyNames) ? keyNames : []);
+      const before = mockStore.whatsappAuthKeys.length;
+      mockStore.whatsappAuthKeys = mockStore.whatsappAuthKeys.filter((k) => {
+        if (!(k.salesperson_id === salespersonId && delSet.has(k.key_name))) return true;
+        if (epochParam !== undefined && revParam !== undefined) {
+          const curE = Number(k.account_epoch || 1);
+          const curR = Number(k.revision || 1);
+          if (!(curE < Number(epochParam) || (curE === Number(epochParam) && curR < Number(revParam)))) {
+            return true;
+          }
+        }
+        return false;
+      });
+      return { rows: [], rowCount: before - mockStore.whatsappAuthKeys.length };
     }
     if (normalized.includes('delete from whatsapp_auth_keys')) {
       const [salespersonId, keyName] = params;
@@ -991,18 +1400,72 @@ async function query(text, params = []) {
       );
       return { rows: found ? [{ exists_flag: 1 }] : [], rowCount: found ? 1 : 0 };
     }
+    if (normalized.includes('from whatsapp_auth_keys') && normalized.includes('key_name = any($2')) {
+      const [salespersonId, keyNames] = params;
+      const nameSet = new Set(Array.isArray(keyNames) ? keyNames : []);
+      const rows = mockStore.whatsappAuthKeys
+        .filter(k => k.salesperson_id === salespersonId && nameSet.has(k.key_name))
+        .map(k => ({
+          key_name: k.key_name,
+          encrypted_payload: k.encrypted_payload,
+          updated_at: k.updated_at,
+          account_epoch: k.account_epoch || 1,
+          revision: k.revision || 1,
+          writer_id: k.writer_id || null,
+        }));
+      return { rows, rowCount: rows.length };
+    }
     if (normalized.includes('from whatsapp_auth_keys')) {
       const [salespersonId, keyName] = params;
       const found = mockStore.whatsappAuthKeys.find(
         k => k.salesperson_id === salespersonId && k.key_name === keyName
       );
-      return { rows: found ? [{ encrypted_payload: found.encrypted_payload }] : [], rowCount: found ? 1 : 0 };
+      return {
+        rows: found
+          ? [{
+              encrypted_payload: found.encrypted_payload,
+              updated_at: found.updated_at,
+              account_epoch: found.account_epoch || 1,
+              revision: found.revision || 1,
+              writer_id: found.writer_id || null,
+            }]
+          : [],
+        rowCount: found ? 1 : 0,
+      };
     }
   }
 
   // ==========================================
   // MEDIA ATTACHMENTS QUERIES (Phase 5)
   // ==========================================
+
+  // Media: Bulk checksum ANY lookup
+  if (normalized.includes('from media_attachments') && normalized.includes('checksum = any($1')) {
+    const checksumSet = new Set(params[0] || []);
+    const rows = mockStore.mediaAttachments.filter(ma => ma.checksum && checksumSet.has(ma.checksum)).map(ma => ({ ...ma }));
+    return { rows, rowCount: rows.length };
+  }
+
+  // Media: Bulk UNNEST insert
+  if (normalized.includes('insert into media_attachments') && normalized.includes('unnest(')) {
+    const [fileNames, filePaths, mimeTypes, fileSizeBytesList, checksums] = params;
+    const rows = [];
+    const now = new Date().toISOString();
+    for (let i = 0; i < filePaths.length; i++) {
+      const newMedia = {
+        id: crypto.randomUUID(),
+        file_name: fileNames[i],
+        file_path: filePaths[i],
+        mime_type: mimeTypes[i],
+        file_size_bytes: fileSizeBytesList[i] || 0,
+        checksum: checksums[i] || null,
+        created_at: now,
+      };
+      mockStore.mediaAttachments.push(newMedia);
+      rows.push({ ...newMedia });
+    }
+    return { rows, rowCount: rows.length };
+  }
 
   // Media: Insert attachment
   if (normalized.includes('insert into media_attachments')) {
@@ -1068,12 +1531,96 @@ async function ping() {
   }
 }
 
+/**
+ * Executes a callback inside a short PostgreSQL transaction using one checked-out client.
+ * Never falls back to mockStore when NODE_ENV === 'production' or DB_REQUIRE_REAL === 'true'.
+ * In non-prod offline mode, snapshots & restores mockStore on rollback to mirror ACID semantics.
+ */
+async function withTransaction(callback) {
+  const acquireStart = Date.now();
+
+  if (isConnected) {
+    const client = await pool.connect();
+    const poolAcquireDurationMs = Date.now() - acquireStart;
+    const txStart = Date.now();
+    try {
+      await query('BEGIN', [], client);
+      const result = await callback(client, { poolAcquireDurationMs });
+      await query('COMMIT', [], client);
+      return {
+        result,
+        meta: {
+          poolAcquireDurationMs,
+          transactionDurationMs: Date.now() - txStart,
+          isRealPostgres: true,
+        },
+      };
+    } catch (err) {
+      try {
+        await query('ROLLBACK', [], client);
+      } catch (rbErr) {
+        console.error('[DB Transaction Rollback Error]:', sanitizeError(rbErr.message));
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const isProduction = config.env === 'production' || process.env.DB_REQUIRE_REAL === 'true';
+  if (isProduction) {
+    throw new Error(`Database unavailable in production mode. Transaction fallback prohibited. Error: ${dbError || 'Not connected'}`);
+  }
+
+  await initMockStore();
+  const poolAcquireDurationMs = Date.now() - acquireStart;
+  const txStart = Date.now();
+
+  // Deep snapshot of mutable mockStore tables so rollback tests behave identically to SQL ROLLBACK
+  const snapshot = {
+    customers: mockStore.customers.map(r => ({ ...r })),
+    conversations: mockStore.conversations.map(r => ({ ...r })),
+    messages: mockStore.messages.map(r => ({ ...r })),
+    mediaAttachments: mockStore.mediaAttachments.map(r => ({ ...r })),
+    lidMappings: mockStore.lidMappings.map(r => ({ ...r })),
+  };
+
+  const txClient = {
+    isMockTxClient: true,
+    query: (text, params) => query(text, params, null),
+  };
+
+  try {
+    await query('BEGIN', [], null);
+    const result = await callback(txClient, { poolAcquireDurationMs });
+    await query('COMMIT', [], null);
+    return {
+      result,
+      meta: {
+        poolAcquireDurationMs,
+        transactionDurationMs: Date.now() - txStart,
+        isRealPostgres: false,
+      },
+    };
+  } catch (err) {
+    await query('ROLLBACK', [], null).catch(() => {});
+    mockStore.customers = snapshot.customers;
+    mockStore.conversations = snapshot.conversations;
+    mockStore.messages = snapshot.messages;
+    mockStore.mediaAttachments = snapshot.mediaAttachments;
+    mockStore.lidMappings = snapshot.lidMappings;
+    throw err;
+  }
+}
+
 module.exports = {
   pool,
   query,
+  withTransaction,
   testConnection,
   ping,
   isConnectionError,
+  isTransientTransactionError,
   getStatus: () => ({
     connected: isConnected,
     database: config.db.database,

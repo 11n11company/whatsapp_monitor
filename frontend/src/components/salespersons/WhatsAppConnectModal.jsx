@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { whatsappAPI } from '../../services/api';
+import { sseManager } from '../../services/sseManager';
 import ConnectionStatusBadge from './ConnectionStatusBadge';
 
 export default function WhatsAppConnectModal({
@@ -26,6 +27,13 @@ export default function WhatsAppConnectModal({
   const [status, setStatus] = useState('Initializing');
   const [syncStatus, setSyncStatus] = useState('Waiting for device pairing');
   const [syncProgress, setSyncProgress] = useState(null);
+  const [durability, setDurability] = useState({
+    transportConnected: false,
+    credentialsPersisted: false,
+    durablyPaired: false,
+    historySyncCompleted: false,
+    historyCoverage: null,
+  });
   const [qrCodeData, setQrCodeData] = useState(null);
   const [qrImageDataUrl, setQrImageDataUrl] = useState(null);
   const [qrExpiresAt, setQrExpiresAt] = useState(null);
@@ -39,7 +47,52 @@ export default function WhatsAppConnectModal({
   const [disconnecting, setDisconnecting] = useState(false);
 
   const pollIntervalRef = useRef(null);
+  const inFlightPollRef = useRef(false);
+  const abortControllerRef = useRef(null);
+  const latestQrTimestampRef = useRef(0);
+  const statusRef = useRef(status);
   const salespersonId = salesperson?.id;
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  const applyConnectionPayload = (data) => {
+    if (!data) return;
+    if (data.status) setStatus(data.status);
+    if (data.syncStatus) setSyncStatus(data.syncStatus);
+    if (data.syncProgress) setSyncProgress(data.syncProgress);
+
+    setDurability((prev) => ({
+      transportConnected:
+        typeof data.transportConnected === 'boolean' ? data.transportConnected : prev.transportConnected,
+      credentialsPersisted:
+        typeof data.credentialsPersisted === 'boolean' ? data.credentialsPersisted : prev.credentialsPersisted,
+      durablyPaired: typeof data.durablyPaired === 'boolean' ? data.durablyPaired : prev.durablyPaired,
+      historySyncCompleted:
+        typeof data.historySyncCompleted === 'boolean' ? data.historySyncCompleted : prev.historySyncCompleted,
+      historyCoverage: data.historyCoverage || data.syncProgress?.historyCoverage || prev.historyCoverage,
+    }));
+
+    if (data.qrCode) {
+      const expTs = data.qrExpiresAt ? new Date(data.qrExpiresAt).getTime() : Date.now() + 60000;
+      if (expTs >= latestQrTimestampRef.current) {
+        latestQrTimestampRef.current = expTs;
+        setQrCodeData(data.qrCode);
+        setQrExpiresAt(data.qrExpiresAt || null);
+      }
+    } else if (data.status === 'Connected' || data.status === 'Disconnected') {
+      setQrCodeData(null);
+      setQrExpiresAt(null);
+    }
+
+    if (data.status === 'Error' && data.message) {
+      setError(data.message);
+    }
+    if (onStatusChange && data.status) {
+      onStatusChange(salespersonId, data.status);
+    }
+  };
 
   // Initialize connection upon opening modal
   const startConnection = async () => {
@@ -48,19 +101,13 @@ export default function WhatsAppConnectModal({
       setLoading(true);
       setError(null);
       setStatus('Initializing');
+      latestQrTimestampRef.current = 0;
 
       const res = await whatsappAPI.connect(salespersonId);
       if (res.success && res.data) {
-        setStatus(res.data.status || 'Connecting');
-        if (res.data.syncStatus) setSyncStatus(res.data.syncStatus);
-        if (res.data.syncProgress) setSyncProgress(res.data.syncProgress);
-        if (res.data.qrCode) {
-          setQrCodeData(res.data.qrCode);
-          setQrExpiresAt(res.data.qrExpiresAt);
-        }
         setIsDemo(res.data.isDemo ?? false);
         setProviderName(res.data.provider || 'baileys');
-        if (onStatusChange) onStatusChange(salespersonId, res.data.status);
+        applyConnectionPayload(res.data);
       }
     } catch (err) {
       const msg = err.response?.data?.message || err.message || 'Failed to initialize WhatsApp connection.';
@@ -71,31 +118,28 @@ export default function WhatsAppConnectModal({
     }
   };
 
-  // Poll connection status
-  const checkStatus = async () => {
-    if (!salespersonId) return;
+  // Bounded non-overlapping fallback poll (ONLY when shared SSE is unhealthy/disconnected)
+  const checkStatusFallback = async () => {
+    if (!salespersonId || inFlightPollRef.current) return;
+    inFlightPollRef.current = true;
     try {
-      const res = await whatsappAPI.getStatus(salespersonId);
+      if (abortControllerRef.current) abortControllerRef.current.abort();
+      abortControllerRef.current = new AbortController();
+      const res = await whatsappAPI.getStatus(salespersonId, {
+        signal: abortControllerRef.current.signal,
+      });
       if (res.success && res.data) {
-        setStatus(res.data.status);
-        if (res.data.syncStatus) setSyncStatus(res.data.syncStatus);
-        if (res.data.syncProgress) setSyncProgress(res.data.syncProgress);
         setIsDemo(res.data.isDemo ?? false);
         setProviderName(res.data.provider || 'baileys');
         setSupportsRefresh(res.data.supportsQRRefresh ?? true);
-
-        if (res.data.qrCode) {
-          setQrCodeData(res.data.qrCode);
-          setQrExpiresAt(res.data.qrExpiresAt);
-        } else if (res.data.status === 'Connected' || res.data.status === 'Disconnected') {
-          setQrCodeData(null);
-          setQrExpiresAt(null);
-        }
-
-        if (onStatusChange) onStatusChange(salespersonId, res.data.status);
+        applyConnectionPayload(res.data);
       }
     } catch (err) {
-      console.warn('Status poll notice:', err.message);
+      if (err?.code !== 'ERR_CANCELED') {
+        console.warn('Status fallback check notice:', err.message);
+      }
+    } finally {
+      inFlightPollRef.current = false;
     }
   };
 
@@ -143,64 +187,71 @@ export default function WhatsAppConnectModal({
     return () => clearInterval(interval);
   }, [qrExpiresAt, status]);
 
-  // Lifecycle initialization, SSE live subscription & fast status poll
+  // Shared SSE subscription + bounded fallback polling (no duplicate EventSource or 1.2s polling!)
   useEffect(() => {
     if (!isOpen || !salespersonId) return;
 
     startConnection();
 
-    // Fast status poll every 1.2s to pick up QR immediately
-    pollIntervalRef.current = setInterval(checkStatus, 1200);
-
-    // Live status subscription via SSE with scoped ticket
-    let eventSource = null;
-    let isMounted = true;
-
-    const connectSSE = async () => {
-      try {
-        let ticket = null;
-        try {
-          const ticketRes = await whatsappAPI.getStreamTicket();
-          if (ticketRes.success && ticketRes.ticket) {
-            ticket = ticketRes.ticket;
+    const syncFallbackTimer = () => {
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      // Run slow 4000ms fallback polling ONLY when shared SSE stream is not connected
+      if (sseManager.getStatus() !== 'connected' && document.visibilityState === 'visible') {
+        pollIntervalRef.current = setInterval(() => {
+          if (sseManager.getStatus() !== 'connected' && document.visibilityState === 'visible') {
+            checkStatusFallback();
           }
-        } catch {
-          return;
-        }
-        if (!isMounted || !ticket) return;
-
-        const sseUrl = whatsappAPI.getLiveStreamUrl(ticket);
-        eventSource = new EventSource(sseUrl);
-
-        eventSource.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            if (data.salespersonId === salespersonId) {
-              if (data.type === 'connection_status') {
-                setStatus(data.status);
-                if (data.syncStatus) setSyncStatus(data.syncStatus);
-                if (data.status === 'Connected') {
-                  setQrCodeData(null);
-                  setQrExpiresAt(null);
-                }
-                if (onStatusChange) onStatusChange(salespersonId, data.status);
-              }
-              if (data.type === 'sync_progress') {
-                setSyncStatus(data.status);
-                if (data.progress) setSyncProgress(data.progress);
-              }
-            }
-          } catch {}
-        };
-      } catch {}
+        }, 4000);
+      }
     };
 
-    connectSSE();
+    const unsubSSE = sseManager.subscribe((data) => {
+      if (!data) return;
+      if (data.type === 'reconcile_needed') {
+        checkStatusFallback();
+        return;
+      }
+      if (data.salespersonId === salespersonId) {
+        if (data.type === 'connection_status') {
+          applyConnectionPayload(data);
+        } else if (data.type === 'sync_progress') {
+          setSyncStatus(data.status);
+          if (data.progress) setSyncProgress(data.progress);
+          setDurability((prev) => ({
+            ...prev,
+            historySyncCompleted:
+              typeof data.historySyncCompleted === 'boolean'
+                ? data.historySyncCompleted
+                : prev.historySyncCompleted,
+            historyCoverage: data.historyCoverage || data.progress?.historyCoverage || prev.historyCoverage,
+          }));
+        }
+      }
+    });
+
+    const unsubStatus = sseManager.subscribeStatus(() => {
+      syncFallbackTimer();
+    });
+
+    const onVisibility = () => syncFallbackTimer();
+    document.addEventListener('visibilitychange', onVisibility);
+    syncFallbackTimer();
 
     return () => {
-      isMounted = false;
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-      if (eventSource) eventSource.close();
+      unsubSSE();
+      unsubStatus();
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
     };
   }, [isOpen, salespersonId]);
 
@@ -413,26 +464,46 @@ export default function WhatsAppConnectModal({
                   </div>
                 </div>
 
-                {/* Sync Progress Telemetry */}
-                {(status === 'Connected' || (syncStatus && syncStatus !== 'Waiting for device pairing')) && (
-                  <div className="pt-2 border-t border-gray-200/60 text-xs space-y-1">
-                    <div className="flex items-center justify-between text-gray-700">
-                      <span className="font-semibold flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>History Sync (Last 3 Days)</span>
-                      </span>
-                      <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                        {syncStatus}
-                      </span>
-                    </div>
-                    {syncProgress && (
-                      <div className="text-[11px] text-gray-500 flex items-center justify-between pt-0.5">
-                        <span>Messages: {syncProgress.messagesProcessed || 0}</span>
-                        <span>Contacts: {syncProgress.customersDiscovered || 0}</span>
-                      </div>
-                    )}
+                {/* Sync Progress & Durability Telemetry */}
+                <div className="pt-2 border-t border-gray-200/60 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className={`px-2 py-0.5 rounded-full font-semibold border ${durability.transportConnected ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-gray-100 text-gray-500 border-gray-200'}`}>
+                      Transport: {durability.transportConnected ? 'Up' : 'Pending'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full font-semibold border ${durability.credentialsPersisted ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-gray-100 text-gray-500 border-gray-200'}`}>
+                      Auth Saved: {durability.credentialsPersisted ? 'Yes' : 'Pending'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full font-semibold border ${durability.durablyPaired ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                      {durability.durablyPaired ? 'Durably Paired' : 'Awaiting Durable Pair'}
+                    </span>
                   </div>
-                )}
+
+                  {(status === 'Connected' || (syncStatus && syncStatus !== 'Waiting for device pairing')) && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-gray-700 gap-2">
+                        <span className="font-semibold flex items-center gap-1.5">
+                          <Sparkles className={`w-3.5 h-3.5 ${durability.historySyncCompleted ? 'text-emerald-600' : 'text-amber-500 animate-pulse'}`} />
+                          <span>History Sync (72h)</span>
+                        </span>
+                        <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 truncate">
+                          {syncStatus}
+                        </span>
+                      </div>
+                      {syncProgress && (
+                        <div className="text-[11px] text-gray-500 flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <span>Saved: {syncProgress.messagesSaved ?? syncProgress.messagesProcessed ?? 0}</span>
+                          <span>Contacts: {syncProgress.customersDiscovered || 0}</span>
+                          <span>Coverage: {durability.historyCoverage || (durability.historySyncCompleted ? 'complete' : 'partial')}</span>
+                        </div>
+                      )}
+                      {syncProgress?.overflow && (
+                        <div className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          Queue backpressure occurred ({syncProgress.droppedMessages || 0} older message(s) omitted; partial coverage).
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Instructions List */}

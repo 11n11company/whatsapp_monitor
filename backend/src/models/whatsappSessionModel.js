@@ -11,7 +11,9 @@ class WhatsAppSessionModel {
       SELECT 
         id, salesperson_id, status, provider, is_demo, 
         qr_code, qr_expires_at, last_connected_at, last_disconnected_at, 
-        error_message, metadata, sync_status, sync_progress, created_at, updated_at
+        error_message, metadata, sync_status, sync_progress,
+        COALESCE(account_epoch, 1) AS account_epoch, paired_jid, owner_instance_id, owner_lease_expires_at,
+        created_at, updated_at
       FROM whatsapp_sessions
       WHERE salesperson_id = $1
       LIMIT 1;
@@ -21,9 +23,74 @@ class WhatsAppSessionModel {
   }
 
   /**
+   * Atomically bump account_epoch for a salesperson on authorized QR reset / logout / account swap.
+   */
+  static async bumpAccountEpoch(salespersonId, { clearPairedJid = false, pairedJid = undefined } = {}) {
+    if (!salespersonId) return { accountEpoch: 1, pairedJid: null };
+    const result = await db.query(
+      `INSERT INTO whatsapp_sessions (salesperson_id, status, provider, is_demo, account_epoch, paired_jid)
+       VALUES ($1, 'Initializing', 'baileys', false, 2, $2)
+       ON CONFLICT (salesperson_id) DO UPDATE SET
+         account_epoch = COALESCE(whatsapp_sessions.account_epoch, 1) + 1,
+         paired_jid = CASE
+           WHEN $3::boolean THEN NULL
+           WHEN $2::varchar IS NOT NULL THEN $2::varchar
+           ELSE whatsapp_sessions.paired_jid
+         END,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING COALESCE(account_epoch, 1) AS account_epoch, paired_jid;`,
+      [salespersonId, pairedJid === undefined ? null : pairedJid, Boolean(clearPairedJid)]
+    );
+    const row = result.rows[0] || {};
+    return {
+      accountEpoch: Number(row.account_epoch || 1),
+      pairedJid: row.paired_jid || null,
+    };
+  }
+
+  /**
+   * Acquire or renew single-worker ownership lease in PostgreSQL for a salesperson session.
+   */
+  static async acquireSessionLease(salespersonId, ownerInstanceId, leaseMs = 45000) {
+    if (!salespersonId || !ownerInstanceId) return { acquired: false };
+    const result = await db.query(
+      `INSERT INTO whatsapp_sessions (salesperson_id, status, provider, is_demo, owner_instance_id, owner_lease_expires_at)
+       VALUES ($1, 'Initializing', 'baileys', false, $2, CURRENT_TIMESTAMP + ($3::bigint * INTERVAL '1 millisecond'))
+       ON CONFLICT (salesperson_id) DO UPDATE SET
+         owner_instance_id = EXCLUDED.owner_instance_id,
+         owner_lease_expires_at = EXCLUDED.owner_lease_expires_at,
+         updated_at = CURRENT_TIMESTAMP
+       WHERE whatsapp_sessions.owner_instance_id IS NULL
+          OR whatsapp_sessions.owner_instance_id = EXCLUDED.owner_instance_id
+          OR whatsapp_sessions.owner_lease_expires_at IS NULL
+          OR whatsapp_sessions.owner_lease_expires_at < CURRENT_TIMESTAMP
+       RETURNING COALESCE(account_epoch, 1) AS account_epoch, paired_jid, owner_instance_id, owner_lease_expires_at;`,
+      [salespersonId, String(ownerInstanceId).slice(0, 128), Number(leaseMs || 45000)]
+    );
+    if (result.rowCount === 0) {
+      return { acquired: false };
+    }
+    return {
+      acquired: true,
+      accountEpoch: Number(result.rows[0].account_epoch || 1),
+      pairedJid: result.rows[0].paired_jid || null,
+      ownerInstanceId: result.rows[0].owner_instance_id,
+      leaseExpiresAt: result.rows[0].owner_lease_expires_at,
+    };
+  }
+
+  static async releaseSessionLease(salespersonId, ownerInstanceId) {
+    if (!salespersonId || !ownerInstanceId) return;
+    await db.query(
+      `UPDATE whatsapp_sessions
+       SET owner_instance_id = NULL, owner_lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE salesperson_id = $1 AND owner_instance_id = $2;`,
+      [salespersonId, String(ownerInstanceId).slice(0, 128)]
+    ).catch(() => {});
+  }
+
+  /**
    * Upsert a WhatsApp session record for a salesperson
-   * @param {Object} data
-   * @returns {Promise<Object>}
    */
   static async upsertSession({
     salespersonId,
@@ -38,14 +105,17 @@ class WhatsAppSessionModel {
     metadata = {},
     syncStatus = null,
     syncProgress = null,
+    accountEpoch = null,
+    pairedJid = undefined,
   }) {
     const queryText = `
       INSERT INTO whatsapp_sessions (
         salesperson_id, status, provider, is_demo, qr_code, 
         qr_expires_at, last_connected_at, last_disconnected_at, 
-        error_message, metadata, sync_status, sync_progress
+        error_message, metadata, sync_status, sync_progress,
+        account_epoch, paired_jid
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'Waiting for device pairing'), COALESCE($12, '{"messagesProcessed": 0, "customersDiscovered": 0, "startDate": null, "endDate": null, "lastSyncAt": null, "error": null}'::jsonb))
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'Waiting for device pairing'), COALESCE($12, '{"messagesProcessed": 0, "customersDiscovered": 0, "startDate": null, "endDate": null, "lastSyncAt": null, "error": null}'::jsonb), COALESCE($13, 1), $14)
       ON CONFLICT (salesperson_id) DO UPDATE SET
         status = EXCLUDED.status,
         provider = EXCLUDED.provider,
@@ -58,11 +128,14 @@ class WhatsAppSessionModel {
         metadata = EXCLUDED.metadata,
         sync_status = COALESCE(EXCLUDED.sync_status, whatsapp_sessions.sync_status),
         sync_progress = COALESCE(EXCLUDED.sync_progress, whatsapp_sessions.sync_progress),
+        account_epoch = GREATEST(COALESCE(whatsapp_sessions.account_epoch, 1), COALESCE($13, 1)),
+        paired_jid = COALESCE($14, whatsapp_sessions.paired_jid),
         updated_at = CURRENT_TIMESTAMP
       RETURNING 
         id, salesperson_id, status, provider, is_demo, 
         qr_code, qr_expires_at, last_connected_at, last_disconnected_at, 
-        error_message, metadata, sync_status, sync_progress, created_at, updated_at;
+        error_message, metadata, sync_status, sync_progress,
+        COALESCE(account_epoch, 1) AS account_epoch, paired_jid, created_at, updated_at;
     `;
 
     const params = [
@@ -78,19 +151,14 @@ class WhatsAppSessionModel {
       JSON.stringify(metadata || {}),
       syncStatus,
       syncProgress ? JSON.stringify(syncProgress) : null,
+      accountEpoch !== null && accountEpoch !== undefined ? Number(accountEpoch) : null,
+      pairedJid === undefined ? null : pairedJid,
     ];
 
     const result = await db.query(queryText, params);
     return result.rows[0];
   }
 
-  /**
-   * Update connection status for a session
-   * @param {string} salespersonId
-   * @param {string} status
-   * @param {string|null} [errorMessage]
-   * @returns {Promise<Object|null>}
-   */
   static async updateStatus(salespersonId, status, errorMessage = null) {
     const queryText = `
       UPDATE whatsapp_sessions
@@ -99,19 +167,12 @@ class WhatsAppSessionModel {
         error_message = $2,
         updated_at = CURRENT_TIMESTAMP
       WHERE salesperson_id = $3
-      RETURNING id, salesperson_id, status, provider, is_demo, updated_at;
+      RETURNING id, salesperson_id, status, provider, is_demo, COALESCE(account_epoch, 1) AS account_epoch, updated_at;
     `;
     const result = await db.query(queryText, [status, errorMessage, salespersonId]);
     return result.rows[0] || null;
   }
 
-  /**
-   * Update synchronization status and progress
-   * @param {string} salespersonId
-   * @param {string} syncStatus
-   * @param {Object|null} [syncProgress]
-   * @returns {Promise<Object|null>}
-   */
   static async updateSyncStatus(salespersonId, syncStatus, syncProgress = null) {
     const queryText = `
       UPDATE whatsapp_sessions
@@ -130,16 +191,14 @@ class WhatsAppSessionModel {
     return result.rows[0] || null;
   }
 
-  /**
-   * Find all active sessions that can be recovered on server startup
-   * @returns {Promise<Array<Object>>}
-   */
   static async findActiveSessions() {
     const queryText = `
       SELECT 
         ws.id, ws.salesperson_id, ws.status, ws.provider, ws.is_demo, 
         ws.qr_code, ws.qr_expires_at, ws.last_connected_at, ws.last_disconnected_at, 
-        ws.error_message, ws.metadata, ws.sync_status, ws.sync_progress, ws.created_at, ws.updated_at,
+        ws.error_message, ws.metadata, ws.sync_status, ws.sync_progress,
+        COALESCE(ws.account_epoch, 1) AS account_epoch, ws.paired_jid,
+        ws.created_at, ws.updated_at,
         s.name AS salesperson_name, s.phone_number AS salesperson_phone, s.is_active AS salesperson_is_active
       FROM whatsapp_sessions ws
       JOIN salespersons s ON s.id = ws.salesperson_id
@@ -152,11 +211,6 @@ class WhatsAppSessionModel {
     return result.rows;
   }
 
-  /**
-   * Mark session as disconnected
-   * @param {string} salespersonId
-   * @returns {Promise<Object|null>}
-   */
   static async markDisconnected(salespersonId) {
     const queryText = `
       UPDATE whatsapp_sessions
@@ -166,6 +220,8 @@ class WhatsAppSessionModel {
         qr_expires_at = NULL,
         last_disconnected_at = CURRENT_TIMESTAMP,
         error_message = NULL,
+        owner_instance_id = NULL,
+        owner_lease_expires_at = NULL,
         updated_at = CURRENT_TIMESTAMP
       WHERE salesperson_id = $1
       RETURNING id, salesperson_id, status, provider, is_demo, last_disconnected_at;
@@ -176,4 +232,3 @@ class WhatsAppSessionModel {
 }
 
 module.exports = WhatsAppSessionModel;
-

@@ -34,13 +34,11 @@ class ConversationController {
       const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
       const offset = (page - 1) * limit;
 
-      // 3. Query messages sorted chronologically
-      const messages = await MessageModel.findByConversationId(conversationId, {
-        limit,
-        offset,
-      });
-
-      const total = await MessageModel.countByConversationId(conversationId);
+      // 3. Query messages & total count in parallel
+      const [messages, total] = await Promise.all([
+        MessageModel.findByConversationId(conversationId, { limit, offset }),
+        MessageModel.countByConversationId(conversationId),
+      ]);
 
       return res.status(200).json({
         success: true,

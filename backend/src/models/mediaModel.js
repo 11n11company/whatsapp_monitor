@@ -23,6 +23,97 @@ class MediaModel {
   }
 
   /**
+   * Bulk look up existing media records matching SHA-256 checksums
+   * @param {Array<string>} checksums
+   * @param {Object|null} [client]
+   * @returns {Promise<Map<string, Object>>}
+   */
+  static async findByChecksumsBatch(checksums = [], client = null) {
+    const map = new Map();
+    const uniqueChecksums = [...new Set(checksums.filter(Boolean))];
+    if (uniqueChecksums.length === 0) return map;
+
+    const queryText = `
+      SELECT id, file_name, file_path, mime_type, file_size_bytes, checksum, created_at
+      FROM media_attachments
+      WHERE checksum = ANY($1::varchar[]);
+    `;
+    const result = await db.query(queryText, [uniqueChecksums], client);
+    for (const row of result.rows) {
+      if (row.checksum) map.set(row.checksum, row);
+    }
+    return map;
+  }
+
+  /**
+   * Bulk insert media attachment metadata records using parameterized UNNEST SQL.
+   * Deduplicates repeated checksums in the same batch and reuses existing checksum matches.
+   * @param {Array<Object>} items
+   * @param {Object|null} [client]
+   * @returns {Promise<Array<Object>>} Ordered 1:1 with input items
+   */
+  static async createBatch(items = [], client = null) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+
+    const checksums = items.map((it) => it.checksum).filter(Boolean);
+    const existingByChecksum = checksums.length > 0 ? await this.findByChecksumsBatch(checksums, client) : new Map();
+
+    const toInsert = [];
+    const seenBatchChecksums = new Map();
+    const targetSlots = new Array(items.length).fill(null);
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it) continue;
+
+      if (it.checksum && existingByChecksum.has(it.checksum)) {
+        targetSlots[i] = { existing: existingByChecksum.get(it.checksum) };
+        continue;
+      }
+      if (it.checksum && seenBatchChecksums.has(it.checksum)) {
+        targetSlots[i] = { insertIdx: seenBatchChecksums.get(it.checksum) };
+        continue;
+      }
+
+      const insertIdx = toInsert.length;
+      if (it.checksum) seenBatchChecksums.set(it.checksum, insertIdx);
+      toInsert.push({
+        fileName: String(it.fileName || 'attachment').slice(0, 255),
+        filePath: String(it.filePath || '').slice(0, 500),
+        mimeType: String(it.mimeType || 'application/octet-stream').slice(0, 100),
+        fileSizeBytes: Number(it.fileSizeBytes || 0),
+        checksum: it.checksum ? String(it.checksum).slice(0, 64) : null,
+      });
+      targetSlots[i] = { insertIdx };
+    }
+
+    let insertedRows = [];
+    if (toInsert.length > 0) {
+      const fileNames = toInsert.map((x) => x.fileName);
+      const filePaths = toInsert.map((x) => x.filePath);
+      const mimeTypes = toInsert.map((x) => x.mimeType);
+      const sizes = toInsert.map((x) => x.fileSizeBytes);
+      const sums = toInsert.map((x) => x.checksum);
+
+      const queryText = `
+        INSERT INTO media_attachments (file_name, file_path, mime_type, file_size_bytes, checksum)
+        SELECT v.file_name, v.file_path, v.mime_type, v.file_size_bytes, v.checksum
+        FROM UNNEST($1::varchar[], $2::varchar[], $3::varchar[], $4::bigint[], $5::varchar[])
+          AS v(file_name, file_path, mime_type, file_size_bytes, checksum)
+        RETURNING id, file_name, file_path, mime_type, file_size_bytes, checksum, created_at;
+      `;
+      const result = await db.query(queryText, [fileNames, filePaths, mimeTypes, sizes, sums], client);
+      insertedRows = result.rows;
+    }
+
+    return targetSlots.map((slot) => {
+      if (!slot) return null;
+      if (slot.existing) return slot.existing;
+      return insertedRows[slot.insertIdx] || null;
+    });
+  }
+
+  /**
    * Find a media attachment by SHA-256 checksum (deduplication)
    * @param {string} checksum
    * @returns {Promise<Object|null>}

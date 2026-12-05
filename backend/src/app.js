@@ -85,7 +85,11 @@ const generalLimiter = rateLimit({
   max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => config.env === 'test' || req.path === '/api/health' || req.path.includes('/live-stream'),
+  skip: (req) =>
+    config.env === 'test' ||
+    req.path.startsWith('/health') ||
+    req.path === '/api/health' ||
+    req.path.includes('/live-stream'),
   message: {
     success: false,
     message: 'Too many requests from this IP, please try again later.',

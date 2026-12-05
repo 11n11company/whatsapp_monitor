@@ -201,6 +201,8 @@ async function deleteSalesperson(req, res, next) {
     }
 
     const deactivated = await SalespersonModel.softDelete(id);
+    const MessageHandler = require('../services/whatsapp/MessageHandler');
+    MessageHandler.cancelSalespersonQueues?.(id, 'salesperson_deactivated');
 
     return res.status(200).json({
       success: true,

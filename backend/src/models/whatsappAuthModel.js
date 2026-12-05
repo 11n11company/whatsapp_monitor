@@ -2,24 +2,344 @@ const db = require('../config/db');
 
 class WhatsAppAuthModel {
   /**
+   * Retrieve highest monotonic (account_epoch, revision) recorded in PostgreSQL for a salesperson.
+   * Used on session init/recovery so new writes strictly advance without clock dependency.
+   * @param {string} salespersonId
+   */
+  static async getKeyMetadataSummary(salespersonId) {
+    if (!salespersonId) {
+      return { maxAccountEpoch: 1, maxRevision: 0, hasCreds: false, dbError: null };
+    }
+    try {
+      const result = await db.query(
+        `SELECT
+           COALESCE(MAX(account_epoch), 1)::bigint AS max_account_epoch,
+           COALESCE(MAX(revision), 0)::bigint AS max_revision,
+           BOOL_OR(key_name = 'creds') AS has_creds
+         FROM whatsapp_auth_keys
+         WHERE salesperson_id = $1;`,
+        [salespersonId]
+      );
+      const row = result.rows[0] || {};
+      return {
+        maxAccountEpoch: Number(row.max_account_epoch || 1),
+        maxRevision: Number(row.max_revision || 0),
+        hasCreds: Boolean(row.has_creds),
+        dbError: null,
+      };
+    } catch (err) {
+      return { maxAccountEpoch: 1, maxRevision: 0, hasCreds: false, dbError: err };
+    }
+  }
+
+  /**
+   * Retrieve encrypted Baileys auth payload, clock-independent revision metadata, and DB timestamp,
+   * distinguishing DB errors from empty rows.
+   * @param {string} salespersonId
+   * @param {string} keyName
+   * @returns {Promise<{ encryptedPayload: Buffer|null, updatedAtMs: number|null, accountEpoch: number, revision: number, writerId: string|null, dbError: Error|null }>}
+   */
+  static async getEncryptedKeyWithMeta(salespersonId, keyName) {
+    if (!salespersonId || !keyName) {
+      return { encryptedPayload: null, updatedAtMs: null, accountEpoch: 0, revision: 0, writerId: null, dbError: null };
+    }
+    try {
+      const result = await db.query(
+        `SELECT encrypted_payload, updated_at, COALESCE(account_epoch, 1) AS account_epoch,
+                COALESCE(revision, 1) AS revision, writer_id
+         FROM whatsapp_auth_keys
+         WHERE salesperson_id = $1 AND key_name = $2
+         LIMIT 1;`,
+        [salespersonId, keyName]
+      );
+      const row = result.rows[0];
+      if (!row || !row.encrypted_payload) {
+        return { encryptedPayload: null, updatedAtMs: null, accountEpoch: 0, revision: 0, writerId: null, dbError: null };
+      }
+      const buf = Buffer.isBuffer(row.encrypted_payload) ? row.encrypted_payload : Buffer.from(row.encrypted_payload);
+      const updatedAtMs = row.updated_at ? new Date(row.updated_at).getTime() : null;
+      return {
+        encryptedPayload: buf,
+        updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : null,
+        accountEpoch: Number(row.account_epoch || 1),
+        revision: Number(row.revision || 1),
+        writerId: row.writer_id || null,
+        dbError: null,
+      };
+    } catch (err) {
+      return { encryptedPayload: null, updatedAtMs: null, accountEpoch: 0, revision: 0, writerId: null, dbError: err };
+    }
+  }
+
+  /**
    * Retrieve encrypted Baileys auth payload from PostgreSQL
    * @param {string} salespersonId
    * @param {string} keyName
    * @returns {Promise<Buffer|null>}
    */
   static async getEncryptedKey(salespersonId, keyName) {
-    if (!salespersonId || !keyName) return null;
+    const res = await this.getEncryptedKeyWithMeta(salespersonId, keyName);
+    return res.encryptedPayload;
+  }
+
+  /**
+   * Bulk fetch multiple encrypted Baileys keys in one SQL round trip
+   * @param {string} salespersonId
+   * @param {Array<string>} keyNames
+   */
+  static async getEncryptedKeysBatch(salespersonId, keyNames) {
+    const keysMap = new Map();
+    if (!salespersonId || !Array.isArray(keyNames) || keyNames.length === 0) {
+      return { keys: keysMap, dbError: null };
+    }
+    const uniqueNames = Array.from(new Set(keyNames.filter(Boolean)));
+    if (uniqueNames.length === 0) {
+      return { keys: keysMap, dbError: null };
+    }
     try {
       const result = await db.query(
-        `SELECT encrypted_payload FROM whatsapp_auth_keys WHERE salesperson_id = $1 AND key_name = $2 LIMIT 1;`,
-        [salespersonId, keyName]
+        `SELECT key_name, encrypted_payload, updated_at,
+                COALESCE(account_epoch, 1) AS account_epoch, COALESCE(revision, 1) AS revision, writer_id
+         FROM whatsapp_auth_keys
+         WHERE salesperson_id = $1 AND key_name = ANY($2::varchar[]);`,
+        [salespersonId, uniqueNames]
       );
-      const raw = result.rows[0]?.encrypted_payload || null;
-      if (!raw) return null;
-      return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-    } catch {
-      return null;
+      for (const row of result.rows) {
+        if (!row?.key_name || !row?.encrypted_payload) continue;
+        const buf = Buffer.isBuffer(row.encrypted_payload) ? row.encrypted_payload : Buffer.from(row.encrypted_payload);
+        const updatedAtMs = row.updated_at ? new Date(row.updated_at).getTime() : null;
+        keysMap.set(row.key_name, {
+          encryptedPayload: buf,
+          updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : null,
+          accountEpoch: Number(row.account_epoch || 1),
+          revision: Number(row.revision || 1),
+          writerId: row.writer_id || null,
+        });
+      }
+      return { keys: keysMap, dbError: null };
+    } catch (err) {
+      return { keys: keysMap, dbError: err };
     }
+  }
+
+  /**
+   * Atomically persist encrypted auth key with PostgreSQL-enforced monotonic (account_epoch, revision) fencing.
+   * Rejects stale or out-of-order writes at the database boundary regardless of wall-clock skew.
+   */
+  static async upsertEncryptedKeyWithRevision(
+    salespersonId,
+    keyName,
+    encryptedPayload,
+    { accountEpoch = 1, revision = 1, writerId = null, client = null } = {}
+  ) {
+    if (!salespersonId || !keyName || !Buffer.isBuffer(encryptedPayload)) {
+      return { persisted: false, reason: 'invalid_input' };
+    }
+    const epochNum = Number(accountEpoch || 1);
+    const revNum = Number(revision || 1);
+    const writerStr = writerId ? String(writerId).slice(0, 128) : null;
+
+    const runUpsert = async (txClient) => {
+      const sessRes = await db.query(
+        `SELECT COALESCE(account_epoch, 1) AS account_epoch
+         FROM whatsapp_sessions
+         WHERE salesperson_id = $1
+         LIMIT 1
+         FOR SHARE;`,
+        [salespersonId],
+        txClient
+      );
+      const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
+      if (sessionEpoch > epochNum) {
+        const staleErr = new Error(
+          `Stale auth write rejected by session epoch fence for ${keyName} (attempted epoch=${epochNum}, active session epoch=${sessionEpoch}).`
+        );
+        staleErr.code = 'STALE_AUTH_WRITE';
+        throw staleErr;
+      }
+
+      const result = await db.query(
+        `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, account_epoch, revision, writer_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+         ON CONFLICT (salesperson_id, key_name) DO UPDATE SET
+           encrypted_payload = EXCLUDED.encrypted_payload,
+           account_epoch = EXCLUDED.account_epoch,
+           revision = EXCLUDED.revision,
+           writer_id = EXCLUDED.writer_id,
+           updated_at = CURRENT_TIMESTAMP
+         WHERE whatsapp_auth_keys.account_epoch < EXCLUDED.account_epoch
+            OR (whatsapp_auth_keys.account_epoch = EXCLUDED.account_epoch AND whatsapp_auth_keys.revision < EXCLUDED.revision)
+         RETURNING salesperson_id, key_name, account_epoch, revision;`,
+        [salespersonId, keyName, encryptedPayload, epochNum, revNum, writerStr],
+        txClient
+      );
+
+      if (result.rowCount === 0) {
+        const staleErr = new Error(
+          `Stale auth write rejected by database boundary for ${keyName} (attempted epoch=${epochNum}, revision=${revNum}).`
+        );
+        staleErr.code = 'STALE_AUTH_WRITE';
+        throw staleErr;
+      }
+
+      return {
+        persisted: true,
+        accountEpoch: Number(result.rows[0].account_epoch),
+        revision: Number(result.rows[0].revision),
+      };
+    };
+
+    if (client) {
+      return runUpsert(client);
+    }
+    const wrapped = await db.withTransaction(runUpsert);
+    return wrapped.result;
+  }
+
+  /**
+   * Transactional bulk upsert & delete of Signal key mutations in minimal SQL round trips
+   * with PostgreSQL-enforced monotonic (account_epoch, revision) fencing.
+   */
+  static async applyKeyMutationsBatch(
+    salespersonId,
+    { upserts = [], deletes = [], accountEpoch = null, revision = null, writerId = null } = {}
+  ) {
+    if (!salespersonId) return { upserted: 0, deleted: 0 };
+    if (upserts.length === 0 && deletes.length === 0) return { upserted: 0, deleted: 0 };
+
+    const useStrictRevision = accountEpoch !== null && revision !== null;
+    const epochNum = Number(accountEpoch || 1);
+    const revNum = Number(revision || 1);
+    const writerStr = writerId ? String(writerId).slice(0, 128) : null;
+
+    if (upserts.length === 1 && deletes.length === 0 && useStrictRevision) {
+      await this.upsertEncryptedKeyWithRevision(salespersonId, upserts[0].keyName, upserts[0].encryptedPayload, {
+        accountEpoch: epochNum,
+        revision: revNum,
+        writerId: writerStr,
+      });
+      return { upserted: 1, deleted: 0, accountEpoch: epochNum, revision: revNum };
+    }
+
+    const wrapped = await db.withTransaction(async (client) => {
+      if (useStrictRevision) {
+        const sessRes = await db.query(
+          `SELECT COALESCE(account_epoch, 1) AS account_epoch
+           FROM whatsapp_sessions
+           WHERE salesperson_id = $1
+           LIMIT 1
+           FOR SHARE;`,
+          [salespersonId],
+          client
+        );
+        const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
+        if (sessionEpoch > epochNum) {
+          const staleErr = new Error(
+            `Stale Signal key batch rejected by session epoch fence (attempted epoch=${epochNum}, active session epoch=${sessionEpoch}).`
+          );
+          staleErr.code = 'STALE_AUTH_WRITE';
+          throw staleErr;
+        }
+
+        // Lock touched salesperson auth rows and verify no newer epoch/revision already committed
+        const lockRes = await db.query(
+          `SELECT key_name, COALESCE(account_epoch, 1)::bigint AS account_epoch,
+                  COALESCE(revision, 1)::bigint AS revision
+           FROM whatsapp_auth_keys
+           WHERE salesperson_id = $1 AND key_name = ANY($2::varchar[])
+           FOR UPDATE;`,
+          [salespersonId, ['creds', ...upserts.map((u) => u.keyName), ...deletes]],
+          client
+        );
+        let existingEpoch = 0;
+        let existingRev = 0;
+        for (const r of lockRes.rows || []) {
+          const e = Number(r.account_epoch || 1);
+          const rev = Number(r.revision || 1);
+          if (e > existingEpoch || (e === existingEpoch && rev > existingRev)) {
+            existingEpoch = e;
+            existingRev = rev;
+          }
+        }
+        if (existingEpoch > epochNum || (existingEpoch === epochNum && existingRev >= revNum)) {
+          const staleErr = new Error(
+            `Stale Signal key batch rejected (attempted epoch=${epochNum}, rev=${revNum} vs existing epoch=${existingEpoch}, rev=${existingRev}).`
+          );
+          staleErr.code = 'STALE_AUTH_WRITE';
+          throw staleErr;
+        }
+      }
+
+      let upserted = 0;
+      let deleted = 0;
+
+      if (upserts.length > 0) {
+        const names = upserts.map((u) => u.keyName);
+        const payloads = upserts.map((u) => u.encryptedPayload);
+        if (useStrictRevision) {
+          const upRes = await db.query(
+            `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, account_epoch, revision, writer_id, updated_at)
+             SELECT $1, v.key_name, v.encrypted_payload, $4, $5, $6, CURRENT_TIMESTAMP
+             FROM UNNEST($2::varchar[], $3::bytea[]) AS v(key_name, encrypted_payload)
+             ON CONFLICT (salesperson_id, key_name) DO UPDATE SET
+               encrypted_payload = EXCLUDED.encrypted_payload,
+               account_epoch = EXCLUDED.account_epoch,
+               revision = EXCLUDED.revision,
+               writer_id = EXCLUDED.writer_id,
+               updated_at = CURRENT_TIMESTAMP
+             WHERE whatsapp_auth_keys.account_epoch < EXCLUDED.account_epoch
+                OR (whatsapp_auth_keys.account_epoch = EXCLUDED.account_epoch AND whatsapp_auth_keys.revision < EXCLUDED.revision)
+             RETURNING key_name;`,
+            [salespersonId, names, payloads, epochNum, revNum, writerStr],
+            client
+          );
+          upserted = upRes.rowCount || 0;
+          if (upserted !== upserts.length) {
+            const staleErr = new Error('Concurrent newer key revision rejected Signal batch upsert.');
+            staleErr.code = 'STALE_AUTH_WRITE';
+            throw staleErr;
+          }
+        } else {
+          await db.query(
+            `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, updated_at)
+             SELECT $1, v.key_name, v.encrypted_payload, CURRENT_TIMESTAMP
+             FROM UNNEST($2::varchar[], $3::bytea[]) AS v(key_name, encrypted_payload)
+             ON CONFLICT (salesperson_id, key_name) DO UPDATE SET
+               encrypted_payload = EXCLUDED.encrypted_payload,
+               revision = COALESCE(whatsapp_auth_keys.revision, 0) + 1,
+               updated_at = CURRENT_TIMESTAMP;`,
+            [salespersonId, names, payloads],
+            client
+          );
+          upserted = upserts.length;
+        }
+      }
+
+      if (deletes.length > 0) {
+        if (useStrictRevision) {
+          const delRes = await db.query(
+            `DELETE FROM whatsapp_auth_keys
+             WHERE salesperson_id = $1
+               AND key_name = ANY($2::varchar[])
+               AND (account_epoch < $3 OR (account_epoch = $3 AND revision < $4));`,
+            [salespersonId, deletes, epochNum, revNum],
+            client
+          );
+          deleted = delRes.rowCount || 0;
+        } else {
+          await db.query(
+            `DELETE FROM whatsapp_auth_keys WHERE salesperson_id = $1 AND key_name = ANY($2::varchar[]);`,
+            [salespersonId, deletes],
+            client
+          );
+          deleted = deletes.length;
+        }
+      }
+
+      return { upserted, deleted, accountEpoch: epochNum, revision: revNum };
+    });
+
+    return wrapped.result;
   }
 
   /**
@@ -41,18 +361,19 @@ class WhatsAppAuthModel {
   }
 
   /**
-   * Persist encrypted Baileys auth payload into PostgreSQL
-   * @param {string} salespersonId
-   * @param {string} keyName
-   * @param {Buffer} encryptedPayload
+   * Persist encrypted Baileys auth payload into PostgreSQL (monotonically bumps revision when not supplied).
    */
-  static async upsertEncryptedKey(salespersonId, keyName, encryptedPayload) {
+  static async upsertEncryptedKey(salespersonId, keyName, encryptedPayload, meta = null) {
     if (!salespersonId || !keyName || !Buffer.isBuffer(encryptedPayload)) return;
+    if (meta && meta.accountEpoch !== undefined && meta.revision !== undefined) {
+      return this.upsertEncryptedKeyWithRevision(salespersonId, keyName, encryptedPayload, meta);
+    }
     await db.query(
-      `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, updated_at)
-       VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+      `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, account_epoch, revision, updated_at)
+       VALUES ($1, $2, $3, 1, 1, CURRENT_TIMESTAMP)
        ON CONFLICT (salesperson_id, key_name) DO UPDATE SET
          encrypted_payload = EXCLUDED.encrypted_payload,
+         revision = COALESCE(whatsapp_auth_keys.revision, 0) + 1,
          updated_at = CURRENT_TIMESTAMP;`,
       [salespersonId, keyName, encryptedPayload]
     );
@@ -60,8 +381,6 @@ class WhatsAppAuthModel {
 
   /**
    * Delete a specific encrypted auth key from PostgreSQL
-   * @param {string} salespersonId
-   * @param {string} keyName
    */
   static async deleteEncryptedKey(salespersonId, keyName) {
     if (!salespersonId || !keyName) return;
@@ -76,15 +395,23 @@ class WhatsAppAuthModel {
   }
 
   /**
-   * Purge all encrypted auth keys for a salesperson
-   * @param {string} salespersonId
+   * Purge all encrypted auth keys for a salesperson (e.g. logout or authorized reset).
+   * Optional maxEpoch guards against a stale socket clearing keys from a newer account epoch!
    */
-  static async clearAllForSalesperson(salespersonId) {
-    if (!salespersonId) return;
+  static async clearAllForSalesperson(salespersonId, { maxAccountEpoch = null } = {}) {
+    if (!salespersonId) return 0;
     try {
-      await db.query(`DELETE FROM whatsapp_auth_keys WHERE salesperson_id = $1;`, [salespersonId]);
+      if (maxAccountEpoch !== null && maxAccountEpoch !== undefined) {
+        const res = await db.query(
+          `DELETE FROM whatsapp_auth_keys WHERE salesperson_id = $1 AND COALESCE(account_epoch, 1) <= $2;`,
+          [salespersonId, Number(maxAccountEpoch)]
+        );
+        return res.rowCount || 0;
+      }
+      const res = await db.query(`DELETE FROM whatsapp_auth_keys WHERE salesperson_id = $1;`, [salespersonId]);
+      return res.rowCount || 0;
     } catch {
-      // Ignore cleanup errors
+      return 0;
     }
   }
 }

@@ -96,7 +96,11 @@ CREATE TABLE IF NOT EXISTS whatsapp_sessions (
 
 ALTER TABLE whatsapp_sessions
     ADD COLUMN IF NOT EXISTS sync_status VARCHAR(50) DEFAULT 'Waiting for device pairing',
-    ADD COLUMN IF NOT EXISTS sync_progress JSONB DEFAULT '{"messagesProcessed": 0, "customersDiscovered": 0, "startDate": null, "endDate": null, "lastSyncAt": null, "error": null}'::jsonb;
+    ADD COLUMN IF NOT EXISTS sync_progress JSONB DEFAULT '{"messagesProcessed": 0, "customersDiscovered": 0, "startDate": null, "endDate": null, "lastSyncAt": null, "error": null}'::jsonb,
+    ADD COLUMN IF NOT EXISTS account_epoch BIGINT NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS paired_jid VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS owner_instance_id VARCHAR(128),
+    ADD COLUMN IF NOT EXISTS owner_lease_expires_at TIMESTAMP WITH TIME ZONE;
 
 -- Indices for sessions
 CREATE INDEX IF NOT EXISTS idx_whatsapp_sessions_status ON whatsapp_sessions(status);
@@ -239,8 +243,12 @@ CREATE TABLE IF NOT EXISTS whatsapp_auth_keys (
     salesperson_id UUID NOT NULL REFERENCES salespersons(id) ON DELETE CASCADE,
     key_name VARCHAR(255) NOT NULL,
     encrypted_payload BYTEA NOT NULL,
+    account_epoch BIGINT NOT NULL DEFAULT 1,
+    revision BIGINT NOT NULL DEFAULT 1,
+    writer_id VARCHAR(128),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (salesperson_id, key_name)
 );
 
 CREATE INDEX IF NOT EXISTS idx_whatsapp_auth_keys_salesperson ON whatsapp_auth_keys(salesperson_id);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_auth_keys_rev ON whatsapp_auth_keys(salesperson_id, account_epoch DESC, revision DESC);

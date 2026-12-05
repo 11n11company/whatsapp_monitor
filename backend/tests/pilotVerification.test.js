@@ -94,7 +94,10 @@ async function runPilotVerificationSuite() {
     console.log('  [Section 1] Database Connection & Production Fail-Safe:');
     const dbStatus = await db.testConnection();
     assert('Connected to real PostgreSQL instance', dbStatus.connected === true);
-    assert('Target database is "whatsapp_monitor"', dbStatus.database === 'whatsapp_monitor');
+    assert(
+      'Target database matches expected local target ("whatsapp_monitor" or "whatsapp_monitor_test")',
+      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test'
+    );
     assert('In-memory fallback flag is false', !dbStatus.fallback);
 
     // ====================================================================

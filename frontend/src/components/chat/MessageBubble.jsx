@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CheckCheck,
   FileText,
@@ -13,19 +13,51 @@ import {
 } from 'lucide-react';
 import { mediaAPI } from '../../services/api';
 
-export default function MessageBubble({ message, repName, customerName, onOpenMedia }) {
+function MessageBubble({ message, repName, customerName, onOpenMedia }) {
   const isOutgoing = message.direction === 'outgoing';
   const type = (message.message_type || 'text').toLowerCase();
   const hasMedia = Boolean(message.media_id);
   const needsInlineMedia = hasMedia && ['image', 'video', 'audio'].includes(type);
+  const isMediaPending =
+    Boolean(message.media_file_path?.startsWith('pending_')) && message.media_status !== 'ready';
+  const isMediaFailed = message.media_status === 'failed';
 
+  const containerRef = useRef(null);
+  const [isVisible, setIsVisible] = useState(!needsInlineMedia);
   const [mediaUrl, setMediaUrl] = useState(null);
-  const [mediaError, setMediaError] = useState(false);
+  const [mediaError, setMediaError] = useState(isMediaFailed);
+
+  // Lazy-observe media bubbles so offscreen attachments don't hammer ticket/media endpoints
+  useEffect(() => {
+    if (!needsInlineMedia || isVisible) return;
+    if (typeof IntersectionObserver === 'undefined' || !containerRef.current) {
+      setIsVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setIsVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    observer.observe(containerRef.current);
+    return () => observer.disconnect();
+  }, [needsInlineMedia, isVisible]);
 
   useEffect(() => {
-    if (!needsInlineMedia || !message.media_id) {
+    if (isMediaFailed) {
+      setMediaError(true);
       setMediaUrl(null);
-      setMediaError(false);
+      return;
+    }
+    if (!needsInlineMedia || !message.media_id || !isVisible || isMediaPending) {
+      if (!isMediaPending && !needsInlineMedia) {
+        setMediaUrl(null);
+        setMediaError(false);
+      }
       return;
     }
 
@@ -50,7 +82,7 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
     return () => {
       isSubscribed = false;
     };
-  }, [needsInlineMedia, message.media_id]);
+  }, [needsInlineMedia, message.media_id, message.media_status, isVisible, isMediaPending, isMediaFailed]);
 
   // Formatted time (e.g. 2:15 PM)
   const formattedTime = message.message_timestamp
@@ -61,7 +93,7 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
     : '';
 
   return (
-    <div className={`flex w-full ${isOutgoing ? 'justify-end' : 'justify-start'} animate-fadeIn`}>
+    <div ref={containerRef} className={`flex w-full ${isOutgoing ? 'justify-end' : 'justify-start'} animate-fadeIn`}>
       <div
         className={`max-w-[85%] sm:max-w-[70%] md:max-w-[65%] rounded-xl px-3.5 py-2.5 shadow-2xs text-xs relative ${
           isOutgoing
@@ -103,17 +135,20 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
                 }
                 className="relative cursor-pointer group rounded-lg overflow-hidden border border-gray-200 bg-gray-100 max-h-56 flex items-center justify-center"
               >
-                {mediaUrl && !mediaError ? (
+                {mediaUrl && !mediaError && !isMediaPending ? (
                   <img
                     src={mediaUrl}
                     alt="WhatsApp Image Attachment"
+                    loading="lazy"
                     className="w-full h-auto object-cover group-hover:scale-102 transition-transform duration-200"
                     onError={() => setMediaError(true)}
                   />
                 ) : (
                   <div className="flex flex-col items-center justify-center p-6 text-gray-400 gap-1">
                     <ImageIcon className="w-8 h-8" />
-                    <span className="text-[10px]">{mediaError ? 'Image unavailable' : 'Loading preview...'}</span>
+                    <span className="text-[10px]">
+                      {mediaError ? 'Image unavailable' : isMediaPending ? 'Pending media download...' : 'Loading preview...'}
+                    </span>
                   </div>
                 )}
               </div>
@@ -256,4 +291,6 @@ export default function MessageBubble({ message, repName, customerName, onOpenMe
     </div>
   );
 }
+
+export default React.memo(MessageBubble);
 

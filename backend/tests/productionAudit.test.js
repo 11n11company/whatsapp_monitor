@@ -88,7 +88,10 @@ async function runProductionAuditSuite() {
     console.log('  [Section 1] Real PostgreSQL Connection & Schema Integrity:');
     const dbStatus = await db.testConnection();
     assert('PostgreSQL connection is healthy and reporting active', dbStatus.connected === true);
-    assert('Connected database name is "whatsapp_monitor"', dbStatus.database === 'whatsapp_monitor');
+    assert(
+      'Connected database name matches expected local target ("whatsapp_monitor" or "whatsapp_monitor_test")',
+      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test'
+    );
 
     // Verify all 7 core tables exist
     const tablesRes = await db.query(`

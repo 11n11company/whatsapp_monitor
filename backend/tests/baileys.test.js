@@ -180,13 +180,23 @@ async function runPhase4Tests() {
     assert('isRealConnection is true', sessionContext.isRealConnection === true);
     assert('QR code is cleared upon connection', sessionContext.qrCode === null);
 
-    // Event 3: Connection close with reconnectable error (515 restartRequired)
+    // Event 3: Connection close with 515 restartRequired (fast pairing restart, not a network failure)
     await provider.handleConnectionUpdate(sessionContext, {
       connection: 'close',
       lastDisconnect: { error: { output: { statusCode: 515 } } },
     });
-    assert('Reconnectable close triggers "Connecting" state', sessionContext.status === 'Connecting');
-    assert('Increments reconnectAttempts', sessionContext.reconnectAttempts === 1);
+    assert('515 restartRequired triggers "Connecting" state', sessionContext.status === 'Connecting');
+    assert('515 restartRequired increments restartAttempts', sessionContext.restartAttempts === 1);
+    assert('515 restartRequired does NOT count as network reconnectAttempts', sessionContext.reconnectAttempts === 0);
+    clearTimeout(sessionContext.reconnectTimer);
+
+    // Event 3b: Connection close with generic network error (500)
+    await provider.handleConnectionUpdate(sessionContext, {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 500 } } },
+    });
+    assert('Network close triggers "Connecting" state', sessionContext.status === 'Connecting');
+    assert('Network close increments reconnectAttempts', sessionContext.reconnectAttempts === 1);
     clearTimeout(sessionContext.reconnectTimer);
 
     // Event 4: Connection close with loggedOut (401)

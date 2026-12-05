@@ -131,6 +131,231 @@ class CustomerModel {
   }
 
   /**
+   * Bulk look up existing customer records by whatsapp_id, lid_jid, or phone_number within a salesperson tenant.
+   * Preserves parameterized query safety using PostgreSQL ANY($n).
+   * @param {string} salespersonId
+   * @param {Object} identities
+   * @param {Object|null} [client]
+   */
+  static async findByIdentitiesBatch(salespersonId, { whatsappIds = [], lidJids = [], phoneNumbers = [] } = {}, client = null) {
+    const uniqueWaIds = [...new Set(whatsappIds.filter(Boolean))];
+    const uniqueLids = [...new Set(lidJids.filter(Boolean))];
+    const uniquePhones = [...new Set(phoneNumbers.filter(Boolean))];
+
+    const byWhatsappId = new Map();
+    const byLidJid = new Map();
+    const byPhone = new Map();
+
+    if (uniqueWaIds.length === 0 && uniqueLids.length === 0 && uniquePhones.length === 0) {
+      return { rows: [], byWhatsappId, byLidJid, byPhone };
+    }
+
+    const queryText = `
+      SELECT id, salesperson_id, whatsapp_id, phone_number, display_name,
+             contact_type, group_subject, lid_jid, profile_picture_url,
+             last_contact_update, created_at, updated_at
+      FROM customers
+      WHERE salesperson_id = $1
+        AND (
+          whatsapp_id = ANY($2::varchar[])
+          OR lid_jid = ANY($3::varchar[])
+          OR phone_number = ANY($4::varchar[])
+        );
+    `;
+
+    const result = await db.query(queryText, [salespersonId, uniqueWaIds, uniqueLids, uniquePhones], client);
+    for (const row of result.rows) {
+      if (row.whatsapp_id) byWhatsappId.set(row.whatsapp_id, row);
+      if (row.lid_jid) byLidJid.set(row.lid_jid, row);
+      if (row.phone_number) byPhone.set(row.phone_number, row);
+    }
+    return { rows: result.rows, byWhatsappId, byLidJid, byPhone };
+  }
+
+  /**
+   * Bulk upsert customers using parameterized PostgreSQL UNNEST with deduplication before SQL execution.
+   * Preserves real display names, group semantics, LID mappings, and strict tenant isolation.
+   * @param {string} salespersonId
+   * @param {Array<Object>} entries
+   * @param {Object|null} [client]
+   * @returns {Promise<Array<Object>>}
+   */
+  static async upsertBatch(salespersonId, entries = [], client = null) {
+    if (!salespersonId || !Array.isArray(entries) || entries.length === 0) {
+      return [];
+    }
+
+    // Deduplicate by (salespersonId, whatsappId) before ON CONFLICT DO UPDATE (prevents PostgreSQL 21000 error)
+    const dedupMap = new Map();
+    for (const raw of entries) {
+      if (!raw || !raw.whatsappId) continue;
+      const waId = String(raw.whatsappId).slice(0, 100);
+      const isGroup = waId.endsWith('@g.us') || raw.contactType === 'group';
+      const resolvedContactType = isGroup ? 'group' : 'individual';
+      const cleanPhone = isGroup ? null : (raw.phoneNumber ? String(raw.phoneNumber).slice(0, 30) : null);
+
+      let cleanDisplayName = sanitizeDisplayName(raw.displayName, cleanPhone, waId);
+      let cleanGroupSubject = raw.groupSubject ? String(raw.groupSubject).trim().slice(0, 255) : null;
+
+      if (isGroup) {
+        if (cleanGroupSubject && !cleanDisplayName) cleanDisplayName = cleanGroupSubject;
+        else if (cleanDisplayName && !cleanGroupSubject) cleanGroupSubject = cleanDisplayName;
+      }
+      if (cleanDisplayName) cleanDisplayName = cleanDisplayName.slice(0, 255);
+
+      const cleanLid = raw.lidJid ? String(raw.lidJid).slice(0, 100) : null;
+      const cleanPic = raw.profilePictureUrl ? String(raw.profilePictureUrl) : null;
+
+      const prev = dedupMap.get(waId);
+      if (!prev) {
+        dedupMap.set(waId, {
+          whatsappId: waId,
+          phoneNumber: cleanPhone,
+          displayName: cleanDisplayName,
+          contactType: resolvedContactType,
+          groupSubject: cleanGroupSubject,
+          lidJid: cleanLid,
+          profilePictureUrl: cleanPic,
+        });
+      } else {
+        dedupMap.set(waId, {
+          whatsappId: waId,
+          phoneNumber: prev.phoneNumber || cleanPhone,
+          displayName: cleanDisplayName || prev.displayName,
+          contactType: resolvedContactType,
+          groupSubject: cleanGroupSubject || prev.groupSubject,
+          lidJid: cleanLid || prev.lidJid,
+          profilePictureUrl: cleanPic || prev.profilePictureUrl,
+        });
+      }
+    }
+
+    const deduped = Array.from(dedupMap.values());
+    if (deduped.length === 0) return [];
+
+    const whatsappIds = [];
+    const phoneNumbers = [];
+    const displayNames = [];
+    const contactTypes = [];
+    const groupSubjects = [];
+    const lidJids = [];
+    const profilePictureUrls = [];
+
+    for (const item of deduped) {
+      whatsappIds.push(item.whatsappId);
+      phoneNumbers.push(item.phoneNumber || null);
+      displayNames.push(item.displayName || null);
+      contactTypes.push(item.contactType);
+      groupSubjects.push(item.groupSubject || null);
+      lidJids.push(item.lidJid || null);
+      profilePictureUrls.push(item.profilePictureUrl || null);
+    }
+
+    const queryText = `
+      INSERT INTO customers (
+        salesperson_id, whatsapp_id, phone_number, display_name,
+        contact_type, group_subject, lid_jid, profile_picture_url,
+        last_contact_update
+      )
+      SELECT
+        $1::uuid,
+        v.whatsapp_id,
+        v.phone_number,
+        v.display_name,
+        v.contact_type,
+        v.group_subject,
+        v.lid_jid,
+        v.profile_picture_url,
+        CURRENT_TIMESTAMP
+      FROM UNNEST(
+        $2::varchar[], $3::varchar[], $4::varchar[], $5::varchar[], $6::varchar[], $7::varchar[], $8::text[]
+      ) AS v(whatsapp_id, phone_number, display_name, contact_type, group_subject, lid_jid, profile_picture_url)
+      ON CONFLICT (salesperson_id, whatsapp_id) DO UPDATE SET
+        display_name = CASE
+          WHEN EXCLUDED.display_name IS NULL OR TRIM(EXCLUDED.display_name) = '' THEN customers.display_name
+          WHEN EXCLUDED.display_name LIKE '%@%' OR EXCLUDED.display_name = customers.phone_number THEN customers.display_name
+          ELSE EXCLUDED.display_name
+        END,
+        group_subject = COALESCE(EXCLUDED.group_subject, customers.group_subject),
+        phone_number = CASE
+          WHEN customers.contact_type = 'group' THEN NULL
+          ELSE COALESCE(EXCLUDED.phone_number, customers.phone_number)
+        END,
+        contact_type = COALESCE(EXCLUDED.contact_type, customers.contact_type),
+        lid_jid = COALESCE(EXCLUDED.lid_jid, customers.lid_jid),
+        profile_picture_url = COALESCE(EXCLUDED.profile_picture_url, customers.profile_picture_url),
+        last_contact_update = CURRENT_TIMESTAMP,
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING
+        id, salesperson_id, whatsapp_id, phone_number, display_name,
+        contact_type, group_subject, lid_jid, profile_picture_url,
+        last_contact_update, created_at, updated_at;
+    `;
+
+    const result = await db.query(
+      queryText,
+      [salespersonId, whatsappIds, phoneNumbers, displayNames, contactTypes, groupSubjects, lidJids, profilePictureUrls],
+      client
+    );
+    return result.rows;
+  }
+
+  /**
+   * Bulk look up phone JIDs for a list of LID JIDs
+   * @param {string} salespersonId
+   * @param {Array<string>} lidJids
+   * @param {Object|null} [client]
+   * @returns {Promise<Map<string, string>>}
+   */
+  static async findPhoneJidsByLidsBatch(salespersonId, lidJids = [], client = null) {
+    const uniqueLids = [...new Set(lidJids.filter(Boolean))];
+    const map = new Map();
+    if (!salespersonId || uniqueLids.length === 0) return map;
+
+    const queryText = `
+      SELECT lid_jid, phone_jid
+      FROM lid_mappings
+      WHERE salesperson_id = $1 AND lid_jid = ANY($2::varchar[]);
+    `;
+    const result = await db.query(queryText, [salespersonId, uniqueLids], client);
+    for (const row of result.rows) {
+      map.set(row.lid_jid, row.phone_jid);
+    }
+    return map;
+  }
+
+  /**
+   * Bulk upsert WhatsApp LID -> Phone JID mappings
+   * @param {string} salespersonId
+   * @param {Array<{ lid: string, pn: string }>} mappings
+   * @param {Object|null} [client]
+   */
+  static async storeLidMappingsBatch(salespersonId, mappings = [], client = null) {
+    if (!salespersonId || !Array.isArray(mappings) || mappings.length === 0) return 0;
+
+    const dedup = new Map();
+    for (const m of mappings) {
+      if (!m || !m.lid || !m.pn) continue;
+      dedup.set(String(m.lid).slice(0, 100), String(m.pn).slice(0, 100));
+    }
+    if (dedup.size === 0) return 0;
+
+    const lids = Array.from(dedup.keys());
+    const pns = Array.from(dedup.values());
+
+    const queryText = `
+      INSERT INTO lid_mappings (salesperson_id, lid_jid, phone_jid, updated_at)
+      SELECT $1::uuid, v.lid_jid, v.phone_jid, CURRENT_TIMESTAMP
+      FROM UNNEST($2::varchar[], $3::varchar[]) AS v(lid_jid, phone_jid)
+      ON CONFLICT (salesperson_id, lid_jid) DO UPDATE SET
+        phone_jid = EXCLUDED.phone_jid,
+        updated_at = CURRENT_TIMESTAMP;
+    `;
+    await db.query(queryText, [salespersonId, lids, pns], client);
+    return dedup.size;
+  }
+
+  /**
    * Update group subject and display name when group metadata changes
    * @param {string} salespersonId
    * @param {string} whatsappId

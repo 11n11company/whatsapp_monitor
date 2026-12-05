@@ -24,6 +24,7 @@ import {
   Download,
 } from 'lucide-react';
 import { salespersonsAPI, customersAPI, conversationsAPI, whatsappAPI } from '../services/api';
+import { sseManager } from '../services/sseManager';
 import MessageBubble from '../components/chat/MessageBubble';
 import MediaViewerModal from '../components/chat/MediaViewerModal';
 
@@ -113,27 +114,34 @@ export default function ConversationsPage() {
   // 2. Fetch customers when salesperson changes
   useEffect(() => {
     if (!selectedSalespersonId) return;
-
-    // Reset customer and message selection when salesperson changes
     setActiveCustomerId(null);
     setActiveCustomer(null);
     setActiveConversationId(null);
     setMessages([]);
     setMobileView('list');
     setMobileDetailsOpen(false);
+  }, [selectedSalespersonId]);
 
-    const fetchCustomers = async () => {
+  const fetchCustomersList = useCallback(
+    async (signal = null, { autoSelectDesktop = false } = {}) => {
+      if (!selectedSalespersonId) {
+        setCustomers([]);
+        return;
+      }
       try {
         setLoadingCustomers(true);
         setError(null);
-        const res = await customersAPI.getBySalesperson(selectedSalespersonId, {
-          search: customerSearch,
-        });
+        const res = await customersAPI.getBySalesperson(
+          selectedSalespersonId,
+          { search: customerSearch },
+          signal ? { signal } : {}
+        );
+
+        if (signal?.aborted) return;
 
         if (res.success && Array.isArray(res.data)) {
           setCustomers(res.data);
 
-          // If initial conversationId was passed in URL, locate matching customer
           if (initialConvId) {
             const found = res.data.find((c) => c.conversation_id === initialConvId);
             if (found) {
@@ -145,29 +153,45 @@ export default function ConversationsPage() {
             }
           }
 
-          // Otherwise on desktop select first customer if available
-          if (res.data.length > 0 && res.data[0].conversation_id && window.innerWidth >= 1024) {
+          if (
+            autoSelectDesktop &&
+            !activeConversationIdRef.current &&
+            res.data.length > 0 &&
+            res.data[0].conversation_id &&
+            window.innerWidth >= 1024
+          ) {
             setActiveCustomerId(res.data[0].id);
             setActiveCustomer(res.data[0]);
             setActiveConversationId(res.data[0].conversation_id);
           }
         }
       } catch (err) {
+        if (err?.code === 'ERR_CANCELED') return;
         setError(err.response?.data?.message || 'Failed to fetch customer conversations.');
       } finally {
-        setLoadingCustomers(false);
+        if (!signal?.aborted) {
+          setLoadingCustomers(false);
+        }
       }
-    };
+    },
+    [selectedSalespersonId, customerSearch, initialConvId]
+  );
 
-    const timer = setTimeout(fetchCustomers, 200);
-    return () => clearTimeout(timer);
-  }, [selectedSalespersonId, customerSearch]);
+  // 2. Fetch customers for selected salesperson (with search debounce and AbortController)
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => fetchCustomersList(controller.signal, { autoSelectDesktop: true }), 200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchCustomersList]);
 
   // Fetch salesperson status & sync telemetry
-  const fetchStatus = useCallback(() => {
+  const fetchStatus = useCallback((signal = null) => {
     if (!selectedSalespersonId) return;
     whatsappAPI
-      .getStatus(selectedSalespersonId)
+      .getStatus(selectedSalespersonId, signal ? { signal } : {})
       .then((res) => {
         if (res.success && res.data) {
           setSalespersonStatus(res.data.status);
@@ -179,58 +203,55 @@ export default function ConversationsPage() {
   }, [selectedSalespersonId]);
 
   useEffect(() => {
-    fetchStatus();
+    const controller = new AbortController();
+    fetchStatus(controller.signal);
+    return () => controller.abort();
   }, [fetchStatus]);
 
-  // 3. Fetch conversation messages (Latest 20 messages first)
-  const fetchMessages = useCallback(async () => {
+  // 3. Fetch conversation messages (Latest 20 messages first, with cancellation guard)
+  const fetchMessages = useCallback((signal = null) => {
     if (!activeConversationId) {
       setMessages([]);
       return;
     }
 
-    try {
-      setLoadingMessages(true);
-      setError(null);
-      const res = await conversationsAPI.getMessages(activeConversationId, {
-        page: 1,
-        limit: 20,
-        salespersonId: selectedSalespersonId,
-      });
-
-      if (res.success && Array.isArray(res.data)) {
-        setMessages(res.data);
-        if (res.pagination) {
-          setMessagePagination(res.pagination);
+    setLoadingMessages(true);
+    setError(null);
+    conversationsAPI
+      .getMessages(
+        activeConversationId,
+        {
+          page: 1,
+          limit: 20,
+          salespersonId: selectedSalespersonId,
+        },
+        signal ? { signal } : {}
+      )
+      .then((res) => {
+        if (signal?.aborted) return;
+        if (res.success && Array.isArray(res.data)) {
+          setMessages(res.data);
+          if (res.pagination) {
+            setMessagePagination(res.pagination);
+          }
         }
-      }
-    } catch (err) {
-      setError(err.response?.data?.message || 'Failed to load messages.');
-    } finally {
-      setLoadingMessages(false);
-    }
+      })
+      .catch((err) => {
+        if (err?.code === 'ERR_CANCELED') return;
+        setError(err.response?.data?.message || 'Failed to load messages.');
+      })
+      .finally(() => {
+        if (!signal?.aborted) {
+          setLoadingMessages(false);
+        }
+      });
   }, [activeConversationId, selectedSalespersonId]);
 
   useEffect(() => {
-    fetchMessages();
+    const controller = new AbortController();
+    fetchMessages(controller.signal);
+    return () => controller.abort();
   }, [fetchMessages]);
-
-  // Handle app resume from background (visibilitychange)
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        fetchStatus();
-        if (activeConversationIdRef.current) {
-          fetchMessages();
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [fetchStatus, fetchMessages]);
 
   // 4. Scroll tracking with upward load-older trigger
   const handleScroll = () => {
@@ -294,160 +315,198 @@ export default function ConversationsPage() {
     }
   };
 
-  // 6. Real-time Live Updates via SSE (Server-Sent Events) with automatic reconnection
+  // 6. Subscribe to single shared tab-level SSE connection (batched history + immediate live)
   useEffect(() => {
-    let eventSource = null;
-    let reconnectTimeout = null;
-    let isMounted = true;
-    let reconnectAttempts = 0;
-
-    const setupSSE = async () => {
-      try {
-        let ticket = null;
-        try {
-          const ticketRes = await whatsappAPI.getStreamTicket();
-          if (ticketRes.success && ticketRes.ticket) {
-            ticket = ticketRes.ticket;
-          }
-        } catch {
-          // Direct fallback
-        }
-
-        if (!isMounted) return;
-
-        const sseUrl = whatsappAPI.getLiveStreamUrl(ticket);
-        eventSource = new EventSource(sseUrl);
-
-        eventSource.onopen = () => {
-          reconnectAttempts = 0;
-          if (isMounted) setSseStatus('connected');
-        };
-
-        eventSource.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-
-            if (data.type === 'new_message') {
-              const customer = data.data?.customer || data.customer || data.payload?.customer;
-              const conversation = data.data?.conversation || data.conversation || data.payload?.conversation;
-              const message = data.data?.message || data.message || data.payload?.message;
-              const repId = data.salespersonId || customer?.salesperson_id;
-
-              if (repId && repId === selectedSalespersonIdRef.current) {
-                if (customer && conversation) {
-                  setCustomers((prev) => {
-                    const idx = prev.findIndex((c) => c.id === customer.id);
-                    if (idx !== -1) {
-                      const updated = [...prev];
-                      updated[idx] = {
-                        ...updated[idx],
-                        ...customer,
-                        last_message_at: conversation.last_message_at,
-                        last_message_preview: conversation.last_message_preview,
-                      };
-                      const [item] = updated.splice(idx, 1);
-                      return [item, ...updated];
-                    } else {
-                      return [
-                        {
-                          ...customer,
-                          conversation_id: conversation.id,
-                          last_message_at: conversation.last_message_at,
-                          last_message_preview: conversation.last_message_preview,
-                        },
-                        ...prev,
-                      ];
-                    }
-                  });
-                }
-
-                if (
-                  activeConversationIdRef.current &&
-                  conversation &&
-                  conversation.id === activeConversationIdRef.current &&
-                  message
-                ) {
-                  setMessages((prev) => {
-                    if (
-                      prev.some(
-                        (m) =>
-                          m.id === message.id ||
-                          (message.whatsapp_message_id && m.whatsapp_message_id === message.whatsapp_message_id)
-                      )
-                    ) {
-                      return prev;
-                    }
-                    return [...prev, message];
-                  });
-                }
-              }
-            }
-
-            if (data.type === 'customer_updated') {
-              const updatedCustomer = data.data || data.payload;
-              const repId = data.salespersonId || updatedCustomer?.salesperson_id;
-
-              if (repId && repId === selectedSalespersonIdRef.current && updatedCustomer) {
-                setCustomers((prev) =>
-                  prev.map((c) => (c.id === updatedCustomer.id ? { ...c, ...updatedCustomer } : c))
-                );
-
-                if (activeCustomerIdRef.current === updatedCustomer.id) {
-                  setActiveCustomer((prev) => (prev ? { ...prev, ...updatedCustomer } : prev));
-                }
-              }
-            }
-
-            if (data.type === 'connection_status') {
-              const repId = data.salespersonId;
-              if (repId && repId === selectedSalespersonIdRef.current) {
-                setSalespersonStatus(data.status);
-                if (data.syncStatus) setSyncStatus(data.syncStatus);
-              }
-            }
-
-            if (data.type === 'sync_progress') {
-              const repId = data.salespersonId;
-              if (repId && repId === selectedSalespersonIdRef.current) {
-                setSyncStatus(data.status);
-                if (data.progress) setSyncProgress(data.progress);
-              }
-            }
-          } catch {
-            // Ignore parse errors / heartbeat
-          }
-        };
-
-        eventSource.onerror = () => {
-          if (isMounted) setSseStatus('reconnecting');
-          if (eventSource) {
-            eventSource.close();
-            eventSource = null;
-          }
-          if (isMounted) {
-            reconnectAttempts++;
-            const delay = Math.min(10000, 1500 * Math.pow(1.5, reconnectAttempts));
-            reconnectTimeout = setTimeout(setupSSE, delay);
-          }
-        };
-      } catch {
-        if (isMounted) {
-          reconnectTimeout = setTimeout(setupSSE, 3000);
+    const applyMessageEventsBatch = (eventsList) => {
+      const relevant = [];
+      for (const evt of eventsList) {
+        const repId =
+          evt.salespersonId ||
+          evt.data?.customer?.salesperson_id ||
+          evt.customer?.salesperson_id;
+        if (repId && repId === selectedSalespersonIdRef.current) {
+          relevant.push(evt);
         }
       }
+      if (relevant.length === 0) return;
+
+      // Single batched customer sidebar update (monotonic timestamp guard prevents older previews overwriting newer ones)
+      setCustomers((prev) => {
+        let next = null;
+        for (const evt of relevant) {
+          const customer = evt.data?.customer || evt.customer || evt.payload?.customer;
+          const conversation = evt.data?.conversation || evt.conversation || evt.payload?.conversation;
+          if (!customer || !conversation) continue;
+
+          if (!next) next = [...prev];
+          const incomingTs = conversation.last_message_at
+            ? new Date(conversation.last_message_at).getTime()
+            : 0;
+          const idx = next.findIndex((c) => c.id === customer.id);
+
+          if (idx !== -1) {
+            const existing = next[idx];
+            const prevTs = existing.last_message_at ? new Date(existing.last_message_at).getTime() : 0;
+            const shouldAdvancePreview = !prevTs || incomingTs >= prevTs;
+            next[idx] = {
+              ...existing,
+              ...customer,
+              conversation_id: existing.conversation_id || conversation.id,
+              last_message_at: shouldAdvancePreview ? conversation.last_message_at : existing.last_message_at,
+              last_message_preview: shouldAdvancePreview
+                ? conversation.last_message_preview
+                : existing.last_message_preview,
+            };
+          } else {
+            next.push({
+              ...customer,
+              conversation_id: conversation.id,
+              last_message_at: conversation.last_message_at,
+              last_message_preview: conversation.last_message_preview,
+            });
+          }
+        }
+
+        if (!next) return prev;
+        next.sort((a, b) => {
+          const ta = a.last_message_at ? new Date(a.last_message_at).getTime() : 0;
+          const tb = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
+          return tb - ta;
+        });
+        return next;
+      });
+
+      // Single batched message thread update for active conversation
+      const activeConvId = activeConversationIdRef.current;
+      if (!activeConvId) return;
+
+      const convMsgs = [];
+      for (const evt of relevant) {
+        const conversation = evt.data?.conversation || evt.conversation || evt.payload?.conversation;
+        const message = evt.data?.message || evt.message || evt.payload?.message;
+        if (conversation && conversation.id === activeConvId && message) {
+          convMsgs.push(message);
+        }
+      }
+      if (convMsgs.length === 0) return;
+
+      setMessages((prev) => {
+        const knownIds = new Set();
+        const knownWaIds = new Set();
+        for (const m of prev) {
+          if (m.id) knownIds.add(m.id);
+          if (m.whatsapp_message_id) knownWaIds.add(m.whatsapp_message_id);
+        }
+
+        const additions = [];
+        for (const msg of convMsgs) {
+          if (msg.id && knownIds.has(msg.id)) continue;
+          if (msg.whatsapp_message_id && knownWaIds.has(msg.whatsapp_message_id)) continue;
+          if (msg.id) knownIds.add(msg.id);
+          if (msg.whatsapp_message_id) knownWaIds.add(msg.whatsapp_message_id);
+          additions.push(msg);
+        }
+
+        if (additions.length === 0) return prev;
+        const merged = [...prev, ...additions];
+        // Sort deterministically by message_timestamp ascending when historical & live mix
+        merged.sort((a, b) => {
+          const ta = a.message_timestamp ? new Date(a.message_timestamp).getTime() : 0;
+          const tb = b.message_timestamp ? new Date(b.message_timestamp).getTime() : 0;
+          if (ta !== tb) return ta - tb;
+          return String(a.id || a.whatsapp_message_id || '').localeCompare(String(b.id || b.whatsapp_message_id || ''));
+        });
+        return merged;
+      });
     };
 
-    setupSSE();
+    const unsubSSE = sseManager.subscribe((data) => {
+      if (!data) return;
+
+      if (data.type === 'history_batch' && Array.isArray(data.events)) {
+        applyMessageEventsBatch(data.events);
+        return;
+      }
+
+      if (data.type === 'new_message') {
+        applyMessageEventsBatch([data]);
+        return;
+      }
+
+      if (data.type === 'media_ready' || data.type === 'media_failed') {
+        const repId = data.salespersonId;
+        if (repId && repId === selectedSalespersonIdRef.current && data.mediaId) {
+          setMessages((prev) => {
+            let changed = false;
+            const next = prev.map((m) => {
+              if (m.media_id !== data.mediaId) return m;
+              changed = true;
+              return {
+                ...m,
+                media_status: data.type === 'media_ready' ? 'ready' : 'failed',
+                media_file_path: data.media?.file_path ?? m.media_file_path,
+                media_file_name: data.media?.file_name ?? m.media_file_name,
+                media_mime_type: data.media?.mime_type ?? m.media_mime_type,
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+        return;
+      }
+
+      if (data.type === 'customer_updated') {
+        const updatedCustomer = data.data || data.payload;
+        const repId = data.salespersonId || updatedCustomer?.salesperson_id;
+
+        if (repId && repId === selectedSalespersonIdRef.current && updatedCustomer) {
+          setCustomers((prev) =>
+            prev.map((c) => (c.id === updatedCustomer.id ? { ...c, ...updatedCustomer } : c))
+          );
+
+          if (activeCustomerIdRef.current === updatedCustomer.id) {
+            setActiveCustomer((prev) => (prev ? { ...prev, ...updatedCustomer } : prev));
+          }
+        }
+        return;
+      }
+
+      if (data.type === 'connection_status') {
+        const repId = data.salespersonId;
+        if (repId && repId === selectedSalespersonIdRef.current) {
+          setSalespersonStatus(data.status);
+          if (data.syncStatus) setSyncStatus(data.syncStatus);
+        }
+        return;
+      }
+
+      if (data.type === 'sync_progress') {
+        const repId = data.salespersonId;
+        if (repId && repId === selectedSalespersonIdRef.current) {
+          setSyncStatus(data.status);
+          if (data.progress) setSyncProgress(data.progress);
+        }
+        return;
+      }
+
+      if (data.type === 'reconcile_needed') {
+        fetchStatus();
+        fetchCustomersList();
+        if (activeConversationIdRef.current) {
+          fetchMessages();
+        }
+      }
+    });
+
+    const unsubStatus = sseManager.subscribeStatus((statusVal) => {
+      setSseStatus(statusVal === 'idle' ? 'connecting' : statusVal);
+    });
 
     return () => {
-      isMounted = false;
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      if (eventSource) {
-        eventSource.close();
-        eventSource = null;
-      }
+      unsubSSE();
+      unsubStatus();
     };
-  }, []);
+  }, [fetchStatus, fetchCustomersList, fetchMessages]);
 
   const selectedSalesperson = useMemo(
     () => salespersons.find((s) => s.id === selectedSalespersonId),
@@ -637,7 +696,7 @@ export default function ConversationsPage() {
     <div className="space-y-3.5 animate-fadeIn">
       {/* Top Controls Header */}
       <div className="bg-white rounded-xl border border-gray-200/80 p-3.5 sm:p-4 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
           <div className="p-2.5 rounded-xl bg-[#075E54]/10 text-[#075E54] shrink-0">
             <MessageSquare className="w-5 h-5" />
           </div>
@@ -657,7 +716,7 @@ export default function ConversationsPage() {
         </div>
 
         {/* Global Rep Selector */}
-        <div className="flex items-center gap-2 w-full md:w-auto">
+        <div className="flex items-center gap-2 w-full md:w-auto md:max-w-[260px] min-w-0 shrink-0">
           <span className="text-xs font-semibold text-gray-500 whitespace-nowrap shrink-0">
             Rep:
           </span>
@@ -677,7 +736,7 @@ export default function ConversationsPage() {
               setMobileDetailsOpen(false);
             }}
             disabled={loadingSalespersons || salespersons.length === 0}
-            className="w-full md:w-auto pl-3 pr-8 py-2 text-xs font-semibold rounded-lg border border-gray-300 bg-white text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#075E54]/30 focus:border-[#075E54] cursor-pointer min-h-[40px] sm:min-h-[36px]"
+            className="w-full md:w-auto max-w-full min-w-0 truncate pl-3 pr-8 py-2 text-xs font-semibold rounded-lg border border-gray-300 bg-white text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#075E54]/30 focus:border-[#075E54] cursor-pointer min-h-[40px] sm:min-h-[36px]"
           >
             {salespersons.map((sp) => (
               <option key={sp.id} value={sp.id}>
@@ -714,13 +773,14 @@ export default function ConversationsPage() {
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 text-gray-600 text-[11px] truncate">
+          <div className="flex items-center gap-1.5 text-gray-600 text-[11px] min-w-0 max-w-full truncate">
             <Sparkles className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-            <span className="font-semibold text-gray-800 hidden sm:inline">3-Day Sync:</span>
+            <span className="font-semibold text-gray-800 hidden sm:inline">72h Sync:</span>
             <span className="text-emerald-950 font-medium truncate">{syncStatus}</span>
             {syncProgress && (
               <span className="text-gray-500 hidden md:inline">
-                ({syncProgress.messagesProcessed || 0} msgs • {syncProgress.customersDiscovered || 0} contacts)
+                ({syncProgress.messagesSaved ?? syncProgress.messagesProcessed ?? 0} saved • {syncProgress.customersDiscovered || 0} contacts
+                {syncProgress.historyCoverage ? ` • ${syncProgress.historyCoverage}` : ''})
               </span>
             )}
           </div>
@@ -753,7 +813,7 @@ export default function ConversationsPage() {
         {/* SECTION 1: CONVERSATION LIST (Mobile & Desktop)           */}
         {/* ========================================================= */}
         <div
-          className={`w-full lg:w-80 lg:shrink-0 border-r border-gray-200 flex-col bg-white ${
+          className={`w-full lg:w-64 xl:w-80 lg:shrink-0 border-r border-gray-200 flex-col bg-white ${
             mobileView === 'list' ? 'flex flex-1' : 'hidden lg:flex'
           }`}
         >
@@ -1101,7 +1161,7 @@ export default function ConversationsPage() {
         {/* SECTION 3: DESKTOP DETAILS COLUMN (lg: visible)           */}
         {/* ========================================================= */}
         {showDetailsPane && (
-          <div className="hidden lg:flex w-72 lg:w-80 border-l border-gray-200 bg-white flex-col overflow-y-auto shrink-0 animate-fadeIn">
+          <div className="hidden lg:flex w-60 xl:w-80 border-l border-gray-200 bg-white flex-col overflow-y-auto shrink-0 animate-fadeIn">
             <div className="p-4 border-b border-gray-100 flex items-center justify-between shrink-0">
               <h4 className="font-bold text-xs text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
                 <Info className="w-4 h-4 text-[#075E54]" />

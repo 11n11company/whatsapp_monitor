@@ -12,21 +12,63 @@ export default function DashboardLayout() {
   const { user } = useAuth();
 
   useEffect(() => {
-    async function checkBackend() {
+    let mounted = true;
+    let pollTimer = null;
+    let abortCtrl = null;
+
+    async function checkBackend(isInitial = false) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (mounted) setServerStatus('offline');
+        return;
+      }
+      if (abortCtrl) abortCtrl.abort();
+      abortCtrl = new AbortController();
       try {
-        const data = await healthAPI.check();
-        if (data.status === 'ok') {
-          setServerStatus('online');
-        } else {
-          setServerStatus('warning');
-        }
-      } catch {
-        setServerStatus('offline');
+        const data = isInitial
+          ? await healthAPI.check({ signal: abortCtrl.signal })
+          : await healthAPI.ready({ signal: abortCtrl.signal });
+        if (!mounted) return;
+        const ok = data.status === 'ok' || data.status === 'ready';
+        setServerStatus(ok ? 'online' : 'warning');
+      } catch (err) {
+        if (err?.code === 'ERR_CANCELED') return;
+        if (mounted) setServerStatus('offline');
       }
     }
-    checkBackend();
-    const interval = setInterval(checkBackend, 30000);
-    return () => clearInterval(interval);
+
+    const startPolling = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          checkBackend(false);
+        }
+      }, 45000);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkBackend(false);
+      }
+    };
+    const handleOnline = () => checkBackend(false);
+    const handleOffline = () => {
+      if (mounted) setServerStatus('offline');
+    };
+
+    checkBackend(true);
+    startPolling();
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      mounted = false;
+      if (pollTimer) clearInterval(pollTimer);
+      if (abortCtrl) abortCtrl.abort();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
 
   return (

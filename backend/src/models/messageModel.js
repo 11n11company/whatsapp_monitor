@@ -71,6 +71,183 @@ class MessageModel {
   }
 
   /**
+   * Bulk check which whatsapp_message_id values already exist for a salesperson.
+   * Avoids creating unnecessary media rows or re-inserting duplicates.
+   * @param {string} salespersonId
+   * @param {Array<string>} whatsappMessageIds
+   * @param {Object|null} [client]
+   * @returns {Promise<Set<string>>}
+   */
+  static async findExistingWhatsAppIdsBatch(salespersonId, whatsappMessageIds = [], client = null) {
+    const existingSet = new Set();
+    const uniqueIds = [...new Set(whatsappMessageIds.filter(Boolean))];
+    if (!salespersonId || uniqueIds.length === 0) return existingSet;
+
+    const queryText = `
+      SELECT whatsapp_message_id
+      FROM messages
+      WHERE salesperson_id = $1 AND whatsapp_message_id = ANY($2::varchar[]);
+    `;
+    const result = await db.query(queryText, [salespersonId, uniqueIds], client);
+    for (const row of result.rows) {
+      if (row.whatsapp_message_id) existingSet.add(row.whatsapp_message_id);
+    }
+    return existingSet;
+  }
+
+  /**
+   * Bulk insert messages using parameterized PostgreSQL UNNEST + ON CONFLICT DO NOTHING.
+   * Deduplicates conflicting input rows cleanly before executing SQL.
+   * Returns only newly inserted rows (never counting ignored DB duplicates).
+   *
+   * @param {string} salespersonId
+   * @param {Array<Object>} items
+   * @param {Object|null} [client]
+   * @returns {Promise<{ insertedRows: Array<Object>, insertedCount: number, duplicatesSkipped: number }>}
+   */
+  static async createBatch(salespersonId, items = [], client = null) {
+    if (!salespersonId || !Array.isArray(items) || items.length === 0) {
+      return { insertedRows: [], insertedCount: 0, duplicatesSkipped: 0 };
+    }
+
+    const dedupMap = new Map();
+    let batchInputDuplicates = 0;
+
+    for (const raw of items) {
+      if (!raw || !raw.whatsappMessageId) continue;
+      const waMsgId = String(raw.whatsappMessageId).slice(0, 255);
+      if (dedupMap.has(waMsgId)) {
+        batchInputDuplicates++;
+        continue;
+      }
+      dedupMap.set(waMsgId, {
+        conversationId: raw.conversationId,
+        customerId: raw.customerId,
+        whatsappMessageId: waMsgId,
+        direction: raw.direction === 'outgoing' ? 'outgoing' : 'incoming',
+        messageType: String(raw.messageType || 'text').slice(0, 50),
+        messageText: raw.messageText || null,
+        mediaId: raw.mediaId || null,
+        participantJid: raw.participantJid ? String(raw.participantJid).slice(0, 100) : null,
+        participantName: raw.participantName ? String(raw.participantName).slice(0, 100) : null,
+        messageTimestamp: raw.messageTimestamp,
+      });
+    }
+
+    const uniqueItems = Array.from(dedupMap.values());
+    if (uniqueItems.length === 0) {
+      return { insertedRows: [], insertedCount: 0, duplicatesSkipped: batchInputDuplicates };
+    }
+
+    const conversationIds = [];
+    const customerIds = [];
+    const whatsappMessageIds = [];
+    const directions = [];
+    const messageTypes = [];
+    const messageTexts = [];
+    const mediaIds = [];
+    const participantJids = [];
+    const participantNames = [];
+    const messageTimestamps = [];
+
+    for (const item of uniqueItems) {
+      conversationIds.push(item.conversationId);
+      customerIds.push(item.customerId);
+      whatsappMessageIds.push(item.whatsappMessageId);
+      directions.push(item.direction);
+      messageTypes.push(item.messageType);
+      messageTexts.push(item.messageText);
+      mediaIds.push(item.mediaId);
+      participantJids.push(item.participantJid);
+      participantNames.push(item.participantName);
+      messageTimestamps.push(item.messageTimestamp);
+    }
+
+    const queryText = `
+      INSERT INTO messages (
+        conversation_id,
+        salesperson_id,
+        customer_id,
+        whatsapp_message_id,
+        direction,
+        message_type,
+        message_text,
+        media_id,
+        participant_jid,
+        participant_name,
+        message_timestamp
+      )
+      SELECT
+        v.conversation_id,
+        $1::uuid,
+        v.customer_id,
+        v.whatsapp_message_id,
+        v.direction,
+        v.message_type,
+        v.message_text,
+        v.media_id,
+        v.participant_jid,
+        v.participant_name,
+        v.message_timestamp
+      FROM UNNEST(
+        $2::uuid[],
+        $3::uuid[],
+        $4::varchar[],
+        $5::varchar[],
+        $6::varchar[],
+        $7::text[],
+        $8::uuid[],
+        $9::varchar[],
+        $10::varchar[],
+        $11::timestamptz[]
+      ) AS v(
+        conversation_id,
+        customer_id,
+        whatsapp_message_id,
+        direction,
+        message_type,
+        message_text,
+        media_id,
+        participant_jid,
+        participant_name,
+        message_timestamp
+      )
+      ON CONFLICT (salesperson_id, whatsapp_message_id) DO NOTHING
+      RETURNING
+        id, conversation_id, salesperson_id, customer_id, whatsapp_message_id,
+        direction, message_type, message_text, media_id, participant_jid, participant_name,
+        message_timestamp, created_at;
+    `;
+
+    const result = await db.query(
+      queryText,
+      [
+        salespersonId,
+        conversationIds,
+        customerIds,
+        whatsappMessageIds,
+        directions,
+        messageTypes,
+        messageTexts,
+        mediaIds,
+        participantJids,
+        participantNames,
+        messageTimestamps,
+      ],
+      client
+    );
+
+    const insertedRows = result.rows || [];
+    const dbConflictDuplicates = Math.max(0, uniqueItems.length - insertedRows.length);
+
+    return {
+      insertedRows,
+      insertedCount: insertedRows.length,
+      duplicatesSkipped: batchInputDuplicates + dbConflictDuplicates,
+    };
+  }
+
+  /**
    * Find message by salesperson ID and WhatsApp message ID
    * @param {string} salespersonId
    * @param {string} whatsappMessageId
@@ -108,10 +285,10 @@ class MessageModel {
         FROM messages m
         LEFT JOIN media_attachments med ON med.id = m.media_id
         WHERE m.conversation_id = $1
-        ORDER BY m.message_timestamp DESC, m.created_at DESC
+        ORDER BY m.message_timestamp DESC, m.created_at DESC, m.id DESC
         LIMIT $2 OFFSET $3
       ) sub
-      ORDER BY sub.message_timestamp ASC, sub.created_at ASC;
+      ORDER BY sub.message_timestamp ASC, sub.created_at ASC, sub.id ASC;
     `;
     const result = await db.query(queryText, [conversationId, limit, offset]);
     return result.rows;

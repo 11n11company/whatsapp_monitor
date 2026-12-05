@@ -30,6 +30,9 @@ async function startServer() {
     console.log(`[Server] WhatsApp Monitor Backend running on http://localhost:${config.port}`);
     console.log(`[Server] Health check available at: http://localhost:${config.port}/api/health`);
     console.log('========================================================\n');
+
+    // Non-blocking warm-up of shared WhatsApp Web version cache
+    ConnectionManager.warmUp?.();
   });
 
   // Test database connection, ensure schema migrations & seed, and recover sessions
@@ -60,7 +63,10 @@ async function startServer() {
   }
 
   // Graceful shutdown handling
+  let shuttingDown = false;
   const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`\n[Server] Received ${signal}. Closing HTTP server gracefully...`);
     await ConnectionManager.shutdown().catch((e) => console.error('[Shutdown Error]', e.message));
     server.close(async () => {

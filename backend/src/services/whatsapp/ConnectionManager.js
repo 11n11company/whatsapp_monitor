@@ -37,6 +37,16 @@ class ConnectionManager {
   }
 
   /**
+   * Non-blocking warm-up hook triggered on server boot
+   */
+  warmUp() {
+    if (this.provider && typeof this.provider.warmVersionCache === 'function') {
+      return Promise.resolve(this.provider.warmVersionCache()).catch(() => {});
+    }
+    return Promise.resolve();
+  }
+
+  /**
    * Initiate connection workflow for an active salesperson
    * @param {Object} salesperson
    */
@@ -48,23 +58,25 @@ class ConnectionManager {
     // Call provider adapter
     const result = await this.provider.initiateConnection(salesperson);
 
-    // Persist session state in database
-    await WhatsAppSessionModel.upsertSession({
-      salespersonId: salesperson.id,
-      status: result.status,
-      provider: result.provider,
-      isDemo: result.isDemo,
-      qrCode: result.qrCode,
-      qrExpiresAt: result.qrExpiresAt,
-      syncStatus: result.syncStatus || 'Waiting for device pairing',
-      syncProgress: result.syncProgress || null,
-      metadata: { initiatedBy: 'admin', phone: salesperson.phone_number },
-    });
+    // Non-managed providers (e.g. Demo) persist synchronously here; managed providers
+    // use version-ordered async queues so stale API responses cannot overwrite newer states.
+    if (!this.provider.hasManagedPersistence) {
+      await WhatsAppSessionModel.upsertSession({
+        salespersonId: salesperson.id,
+        status: result.status,
+        provider: result.provider,
+        isDemo: result.isDemo,
+        qrCode: result.qrCode,
+        qrExpiresAt: result.qrExpiresAt,
+        syncStatus: result.syncStatus || 'Waiting for device pairing',
+        syncProgress: result.syncProgress || null,
+        metadata: { initiatedBy: 'admin', phone: salesperson.phone_number },
+      });
 
-    // Synchronize salesperson connection_status
-    await SalespersonModel.update(salesperson.id, {
-      connection_status: result.status,
-    });
+      await SalespersonModel.update(salesperson.id, {
+        connection_status: result.status,
+      });
+    }
 
     return {
       ...result,
@@ -82,19 +94,24 @@ class ConnectionManager {
   async getStatus(salespersonId) {
     const liveStatus = await this.provider.getConnectionStatus(salespersonId);
 
-    // Update database status if changed
+    // Update database status if changed and provider isn't currently flushing a newer state transition
     const dbSession = await WhatsAppSessionModel.findBySalespersonId(salespersonId);
-    if (dbSession && dbSession.status !== liveStatus.status) {
+    const pendingSync = typeof this.provider.isDbSyncPending === 'function' && this.provider.isDbSyncPending(salespersonId);
+    if (!pendingSync && dbSession && dbSession.status !== liveStatus.status) {
       await WhatsAppSessionModel.updateStatus(salespersonId, liveStatus.status);
       await SalespersonModel.update(salespersonId, {
         connection_status: liveStatus.status,
       });
     }
 
+    const effectiveSyncStatus = (dbSession?.sync_status === 'Waiting for device pairing' && liveStatus.status === 'Connected')
+      ? (liveStatus.syncStatus || 'Initial sync pending')
+      : (dbSession?.sync_status || liveStatus.syncStatus || 'Waiting for device pairing');
+
     return {
       salespersonId,
       ...liveStatus,
-      syncStatus: dbSession?.sync_status || liveStatus.syncStatus || 'Waiting for device pairing',
+      syncStatus: effectiveSyncStatus,
       syncProgress: dbSession?.sync_progress || liveStatus.syncProgress || null,
       liveMonitoring: liveStatus.status === 'Connected',
       supportsQRRefresh: this.provider.supportsQRRefresh(),
@@ -107,13 +124,44 @@ class ConnectionManager {
    */
   async getSyncStatus(salespersonId) {
     const statusData = await this.getStatus(salespersonId);
+    let syncProgress = statusData.syncProgress || {};
+    let syncStatus = statusData.syncStatus;
+
+    try {
+      const db = require('../../config/db');
+      if (db.getStatus().connected) {
+        const HistorySyncJobModel = require('../../models/historySyncJobModel');
+        const MediaDownloadJobModel = require('../../models/mediaDownloadJobModel');
+        const [jobStats, mediaStats] = await Promise.all([
+          HistorySyncJobModel.getQueueStats(salespersonId),
+          MediaDownloadJobModel.getPendingStats(salespersonId),
+        ]);
+        const pendingJobs = jobStats.pendingJobs + jobStats.processingJobs + jobStats.retryWaitJobs;
+        syncProgress = {
+          ...syncProgress,
+          pendingJobs,
+          failedJobs: jobStats.failedJobs,
+          quarantinedJobs: jobStats.quarantinedJobs,
+          durableStagedMessages: Math.max(syncProgress.durableStagedMessages || 0, jobStats.stagedMessages),
+          pendingMedia: mediaStats.pendingMedia,
+        };
+        if (pendingJobs > 0) {
+          syncProgress.historySyncCompleted = false;
+          syncProgress.historyCoverage = 'partial';
+          syncStatus = 'Synchronizing recent messages';
+        }
+      }
+    } catch {
+      // Non-fatal fallback to session snapshot
+    }
+
     return {
       salespersonId,
       connectionStatus: statusData.status,
-      syncStatus: statusData.syncStatus,
-      syncProgress: statusData.syncProgress,
+      syncStatus,
+      syncProgress,
       liveMonitoring: statusData.liveMonitoring,
-      lastSyncAt: statusData.syncProgress?.lastSyncAt || null,
+      lastSyncAt: syncProgress?.lastSyncAt || null,
     };
   }
 
@@ -136,20 +184,20 @@ class ConnectionManager {
 
     const result = await this.provider.refreshQRCode(salespersonId);
 
-    // Update database session
-    await WhatsAppSessionModel.upsertSession({
-      salespersonId,
-      status: result.status,
-      provider: result.provider,
-      isDemo: result.isDemo,
-      qrCode: result.qrCode,
-      qrExpiresAt: result.qrExpiresAt,
-    });
+    if (!this.provider.hasManagedPersistence) {
+      await WhatsAppSessionModel.upsertSession({
+        salespersonId,
+        status: result.status,
+        provider: result.provider,
+        isDemo: result.isDemo,
+        qrCode: result.qrCode,
+        qrExpiresAt: result.qrExpiresAt,
+      });
 
-    // Synchronize salesperson table
-    await SalespersonModel.update(salespersonId, {
-      connection_status: result.status,
-    });
+      await SalespersonModel.update(salespersonId, {
+        connection_status: result.status,
+      });
+    }
 
     return result;
   }
@@ -193,11 +241,18 @@ class ConnectionManager {
   }
 
   /**
-   * Gracefully close all provider sockets during server shutdown
+   * Gracefully close all provider sockets, flush pending auth writes & drain background queues during shutdown
    */
   async shutdown() {
     if (this.provider && typeof this.provider.shutdownAll === 'function') {
-      await this.provider.shutdownAll();
+      return this.provider.shutdownAll();
+    } else {
+      const { flushAllCoordinators } = require('./AuthPersistenceCoordinator');
+      const MessageHandler = require('./MessageHandler');
+      await Promise.all([
+        flushAllCoordinators().catch(() => {}),
+        MessageHandler.shutdownQueues?.(),
+      ]);
     }
   }
 }

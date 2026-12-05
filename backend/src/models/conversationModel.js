@@ -21,6 +21,91 @@ class ConversationModel {
   }
 
   /**
+   * Bulk find or create conversations for unique customer IDs under one salesperson.
+   * Deduplicates customerIds before executing parameterized UNNEST SQL.
+   * @param {string} salespersonId
+   * @param {Array<string>} customerIds
+   * @param {Object|null} [client]
+   * @returns {Promise<Map<string, Object>>} Map of customerId -> conversation record
+   */
+  static async findOrCreateBatch(salespersonId, customerIds = [], client = null) {
+    const convMap = new Map();
+    const uniqueCustomerIds = [...new Set(customerIds.filter(Boolean))];
+    if (!salespersonId || uniqueCustomerIds.length === 0) return convMap;
+
+    const queryText = `
+      INSERT INTO conversations (salesperson_id, customer_id)
+      SELECT $1::uuid, v.customer_id
+      FROM UNNEST($2::uuid[]) AS v(customer_id)
+      ON CONFLICT (salesperson_id, customer_id) DO UPDATE SET
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING id, salesperson_id, customer_id, last_message_at, last_message_preview, created_at, updated_at;
+    `;
+
+    const result = await db.query(queryText, [salespersonId, uniqueCustomerIds], client);
+    for (const row of result.rows) {
+      convMap.set(row.customer_id, row);
+    }
+    return convMap;
+  }
+
+  /**
+   * Bulk conditionally update last_message_at and last_message_preview for conversations.
+   * Only updates when candidate timestamp is >= currently stored last_message_at.
+   * Deduplicates multiple updates for the same conversation cleanly keeping newest message.
+   * @param {Array<{ conversationId: string, lastMessageAt: string|Date, lastMessagePreview: string }>} updates
+   * @param {Object|null} [client]
+   * @returns {Promise<Array<Object>>}
+   */
+  static async updateLastMessageBatch(updates = [], client = null) {
+    if (!Array.isArray(updates) || updates.length === 0) return [];
+
+    // Keep strictly the newest message per conversationId (tie-break deterministically by first sorted newest item)
+    const newestByConv = new Map();
+    for (const upd of updates) {
+      if (!upd || !upd.conversationId || !upd.lastMessageAt) continue;
+      const incomingMs = new Date(upd.lastMessageAt).getTime();
+      if (!Number.isFinite(incomingMs)) continue;
+
+      const existing = newestByConv.get(upd.conversationId);
+      if (!existing || incomingMs > existing.tsMs) {
+        newestByConv.set(upd.conversationId, {
+          conversationId: upd.conversationId,
+          lastMessageAt: typeof upd.lastMessageAt === 'string' ? upd.lastMessageAt : new Date(upd.lastMessageAt).toISOString(),
+          lastMessagePreview: upd.lastMessagePreview || '',
+          tsMs: incomingMs,
+        });
+      }
+    }
+
+    const deduped = Array.from(newestByConv.values());
+    if (deduped.length === 0) return [];
+
+    const convIds = [];
+    const timestamps = [];
+    const previews = [];
+    for (const item of deduped) {
+      convIds.push(item.conversationId);
+      timestamps.push(item.lastMessageAt);
+      previews.push(item.lastMessagePreview);
+    }
+
+    const queryText = `
+      UPDATE conversations AS conv
+      SET last_message_at = v.last_message_at,
+          last_message_preview = v.last_message_preview,
+          updated_at = CURRENT_TIMESTAMP
+      FROM UNNEST($1::uuid[], $2::timestamptz[], $3::text[]) AS v(id, last_message_at, last_message_preview)
+      WHERE conv.id = v.id
+        AND (conv.last_message_at IS NULL OR conv.last_message_at <= v.last_message_at)
+      RETURNING conv.id, conv.salesperson_id, conv.customer_id, conv.last_message_at, conv.last_message_preview, conv.updated_at;
+    `;
+
+    const result = await db.query(queryText, [convIds, timestamps, previews], client);
+    return result.rows;
+  }
+
+  /**
    * Find conversation by UUID with customer and salesperson metadata
    * @param {string} id
    * @returns {Promise<Object|null>}
