@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   MessageSquare,
@@ -69,6 +69,9 @@ export default function ConversationsPage() {
   });
 
   const chatContainerRef = useRef(null);
+  // Customer list reading position: re-sorting on live updates must not jump the reader to the top
+  const listContainerRef = useRef(null);
+  const listScrollTopRef = useRef(0);
   const messagesEndRef = useRef(null);
   const isNearBottomRef = useRef(true);
 
@@ -121,7 +124,16 @@ export default function ConversationsPage() {
     setMessages([]);
     setMobileView('list');
     setMobileDetailsOpen(false);
+    listScrollTopRef.current = 0; // a different rep starts at the top of its own list
   }, [selectedSalespersonId]);
+
+  // Restore the reader's list position after a re-render (e.g. a live message re-sorts the list)
+  useLayoutEffect(() => {
+    const el = listContainerRef.current;
+    if (el && listScrollTopRef.current > 0 && el.scrollTop !== listScrollTopRef.current) {
+      el.scrollTop = listScrollTopRef.current;
+    }
+  }, [customers]);
 
   const fetchCustomersList = useCallback(
     async (signal = null, { autoSelectDesktop = false } = {}) => {
@@ -266,10 +278,16 @@ export default function ConversationsPage() {
     }
   };
 
-  // Scroll down smoothly on initial message load or when near bottom
+  // A newly opened conversation starts at the latest message
   useEffect(() => {
-    if (isNearBottomRef.current && messagesEndRef.current) {
-      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    isNearBottomRef.current = true;
+  }, [activeConversationId]);
+
+  // Scroll only the message viewport (never the page) when new messages arrive and the reader is near the bottom
+  useEffect(() => {
+    const el = chatContainerRef.current;
+    if (el && isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [messages]);
 
@@ -704,9 +722,10 @@ export default function ConversationsPage() {
   };
 
   return (
-    <div className="space-y-3.5 animate-fadeIn">
-      {/* Top Controls Header */}
-      <div className="bg-white rounded-xl border border-gray-200/80 p-3.5 sm:p-4 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+    // Mobile: the page fills the dynamic viewport below the app header so only the panels scroll.
+    <div className="flex flex-col gap-3.5 animate-fadeIn min-w-0 h-[calc(100dvh-4rem-0.875rem-1rem-env(safe-area-inset-bottom,0px))] sm:h-[calc(100dvh-4rem-1.5rem-1rem-env(safe-area-inset-bottom,0px))] lg:h-auto">
+      {/* Top Controls Header (hidden in mobile chat view for full-height reading) */}
+      <div className={`bg-white rounded-xl border border-gray-200/80 p-3.5 sm:p-4 shadow-2xs flex-col md:flex-row md:items-center justify-between gap-3 shrink-0 ${mobileView === 'chat' ? 'hidden lg:flex' : 'flex'}`}>
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <div className="p-2.5 rounded-xl bg-[#075E54]/10 text-[#075E54] shrink-0">
             <MessageSquare className="w-5 h-5" />
@@ -760,7 +779,7 @@ export default function ConversationsPage() {
 
       {/* Operational Status & Background Sync Telemetry Bar */}
       {selectedSalesperson && (
-        <div className="bg-emerald-50/60 rounded-xl border border-emerald-200/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <div className={`bg-emerald-50/60 rounded-xl border border-emerald-200/80 px-3.5 py-2.5 flex-wrap items-center justify-between gap-2.5 text-xs shrink-0 ${mobileView === 'chat' ? 'hidden lg:flex' : 'flex'}`}>
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-1.5 font-semibold text-gray-800">
               <span
@@ -819,13 +838,13 @@ export default function ConversationsPage() {
       {/* Mobile: Full-width switches between List and Chat         */}
       {/* Desktop (lg:): Three simultaneous side-by-side columns    */}
       {/* ========================================================= */}
-      <div className="bg-white rounded-2xl border border-gray-200/90 shadow-sm overflow-hidden flex flex-col lg:flex-row h-[calc(100dvh-220px)] min-h-[520px] max-h-[820px]">
+      <div className="relative flex-1 min-h-0 bg-white rounded-2xl border border-gray-200/90 shadow-sm overflow-hidden flex flex-col lg:flex-row lg:flex-none lg:h-[calc(100dvh-220px)] lg:min-h-[520px] lg:max-h-[820px]">
         {/* ========================================================= */}
         {/* SECTION 1: CONVERSATION LIST (Mobile & Desktop)           */}
         {/* ========================================================= */}
         <div
-          className={`w-full lg:w-64 xl:w-80 lg:shrink-0 border-r border-gray-200 flex-col bg-white ${
-            mobileView === 'list' ? 'flex flex-1' : 'hidden lg:flex'
+          className={`absolute inset-0 min-h-0 min-w-0 flex flex-col bg-white transition-transform duration-200 ease-out lg:static lg:inset-auto lg:w-64 xl:w-80 lg:shrink-0 lg:translate-x-0 lg:visible lg:flex lg:border-r lg:border-gray-200 ${
+            mobileView === 'list' ? 'translate-x-0 visible' : '-translate-x-full invisible'
           }`}
         >
           {/* Search bar */}
@@ -851,7 +870,13 @@ export default function ConversationsPage() {
           </div>
 
           {/* Customer list items */}
-          <div className="divide-y divide-gray-100 overflow-y-auto flex-1">
+          <div
+            ref={listContainerRef}
+            onScroll={(e) => {
+              listScrollTopRef.current = e.currentTarget.scrollTop;
+            }}
+            className="divide-y divide-gray-100 overflow-y-auto overscroll-contain flex-1 min-h-0"
+          >
             {loadingCustomers ? (
               <div className="p-10 flex flex-col items-center justify-center gap-2">
                 <div className="w-6 h-6 border-2 border-emerald-200 border-t-[#075E54] rounded-full animate-spin" />
@@ -942,18 +967,18 @@ export default function ConversationsPage() {
         {/* SECTION 2: CHAT VIEWER (Mobile Full-Screen & Desktop Flex) */}
         {/* ========================================================= */}
         <div
-          className={`flex-1 flex-col bg-[#EFEAE2] min-w-0 ${
-            mobileView === 'chat' ? 'flex' : 'hidden lg:flex'
+          className={`absolute inset-0 min-h-0 min-w-0 flex flex-col bg-[#EFEAE2] transition-transform duration-200 ease-out lg:static lg:inset-auto lg:flex-1 lg:translate-x-0 lg:visible lg:flex ${
+            mobileView === 'chat' ? 'translate-x-0 visible' : 'translate-x-full invisible'
           }`}
         >
           {/* Chat Header */}
           <div className="h-16 px-3 sm:px-4 bg-[#F0F2F5] border-b border-gray-200 flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-2 sm:gap-3 truncate min-w-0">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
               {/* Mobile Back Button to return to conversation list */}
               <button
                 type="button"
                 onClick={() => setMobileView('list')}
-                className="lg:hidden min-w-[44px] min-h-[44px] -ml-1 flex items-center justify-center rounded-lg text-gray-700 hover:bg-gray-200/70 active:bg-gray-300 transition-colors cursor-pointer"
+                className="lg:hidden shrink-0 min-w-[44px] min-h-[44px] -ml-1 flex items-center justify-center rounded-lg text-gray-700 hover:bg-gray-200/70 active:bg-gray-300 transition-colors cursor-pointer"
                 aria-label="Back to conversation list"
               >
                 <ChevronLeft className="w-6 h-6 text-gray-700" />
@@ -1071,7 +1096,7 @@ export default function ConversationsPage() {
           <div
             ref={chatContainerRef}
             onScroll={handleScroll}
-            className="flex-1 p-3 sm:p-4 overflow-y-auto space-y-3"
+            className="flex-1 min-h-0 p-3 sm:p-4 overflow-y-auto overscroll-contain space-y-3"
           >
             {/* Top Security & Encryption Notice */}
             <div className="text-center my-1">
