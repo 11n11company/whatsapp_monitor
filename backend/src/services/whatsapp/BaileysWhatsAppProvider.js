@@ -15,6 +15,7 @@ const db = require('../../config/db');
 const perfLogger = require('../../utils/perfLogger');
 const liveDiag = require('../../utils/liveDiagnostics');
 const config = require('../../config/env');
+const { LeaseRetryScheduler } = require('./LeaseRetryScheduler');
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
 const { DisconnectReason, Browsers, fetchLatestBaileysVersion, DEFAULT_CONNECTION_CONFIG, proto } = baileys;
@@ -47,6 +48,12 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     super('baileys');
     this.isDemo = false;
     this.hasManagedPersistence = true;
+    // Bounded retries for sessions whose recovery was blocked by a live lease (cancelled on disconnect/purge/shutdown)
+    this._recovering = new Set(); // salespersons with a recovery attempt in flight
+    this._recoveryPassDone = false; // true once the boot-time recovery pass has finished
+    this._leaseRetry = new LeaseRetryScheduler({
+      onGiveUp: () => console.warn('[Baileys] Lease-blocked session recovery gave up after maximum retries (will retry on next restart).'),
+    });
     this.storageRoot =
       options.storageRoot ||
       (process.env.WA_SESSION_STORAGE_DIR
@@ -406,6 +413,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const salespersonId = sessionContext.salespersonId;
     sessionContext.cancelled = true;
     clearTimeout(sessionContext.reconnectTimer);
+    this._leaseRetry.cancel(salespersonId);
     this._stopSessionLeaseRenewal(sessionContext);
     sessionContext.resolveInitialWait?.({ type: 'lease_lost' });
     sessionContext.syncListenerUnsubscribe?.();
@@ -504,6 +512,10 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           : Date.now() + leaseMs;
         sessionContext.leaseExpiresAtMs = Number.isFinite(nextExp) ? nextExp : Date.now() + leaseMs;
         this._armLeaseExpiryCutoff(sessionContext);
+        // Ownership is valid again: replay auth writes deferred while the lease was not held.
+        sessionContext.authState?.coordinator?.retryDeferredOwnership?.().catch((err) => {
+          perfLogger.logPerf('wa.auth.deferred_retry_failed', { salespersonId: sessionContext.salespersonId, error: err?.message });
+        });
       } catch (renewErr) {
         perfLogger.logPerf('wa.lease.renew_failed', {
           salespersonId: sessionContext.salespersonId,
@@ -800,6 +812,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     if (forceReset) {
       if (this._isDbLeaseRequired()) {
         try {
+          this._leaseRetry.cancel(salespersonId); // reset: pending lease retries must not resurrect the old account
           const bumped = await WhatsAppSessionModel.bumpAccountEpoch(salespersonId, { clearPairedJid: true });
           accountEpoch = Number(bumped?.accountEpoch);
           if (!Number.isFinite(accountEpoch) || accountEpoch < 2) {
@@ -1629,6 +1642,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         clearTimeout(sessionContext.reconnectTimer);
         this._stopSessionLeaseRenewal(sessionContext);
         if (db.getStatus().connected) {
+          this._leaseRetry.cancel(salespersonId); // logged out / reset
           const bumped = await WhatsAppSessionModel.bumpAccountEpoch(salespersonId, { clearPairedJid: true }).catch(() => null);
           await HistorySyncJobModel.quarantineObsoleteJobs(salespersonId, { reason: 'logged_out' }).catch(() => {});
           await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
@@ -2077,7 +2091,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   async syncDatabaseState(sessionContext, extra = {}) {
     const { salespersonId, status, provider, isDemo, qrCode, qrExpiresAt, message, errorMessage, syncStatus, syncProgress } = sessionContext;
     try {
-      await WhatsAppSessionModel.upsertSession({
+      const written = await WhatsAppSessionModel.upsertSession({
         salespersonId,
         status,
         provider,
@@ -2092,7 +2106,13 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         lastDisconnectedAt: extra.lastDisconnectedAt || null,
         accountEpoch: sessionContext.accountEpoch || null,
         pairedJid: sessionContext.pairedJid !== undefined ? sessionContext.pairedJid : undefined,
+        fenceOwnerInstanceId: durableSyncCoordinator.getInstanceId(),
       });
+      if (!written) {
+        // Fenced out: another worker owns this account or a newer epoch exists. Do not touch the stored state.
+        console.warn(`[Baileys][${salespersonId}] Stale session status write rejected by ownership/epoch fence.`);
+        return;
+      }
 
       await SalespersonModel.update(salespersonId, {
         connection_status: status,
@@ -2116,17 +2136,22 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       const dbSession = await WhatsAppSessionModel.findBySalespersonId(salespersonId);
       if (dbSession) {
         const isExpired = dbSession.qr_expires_at && Date.now() > new Date(dbSession.qr_expires_at).getTime();
-        const effectiveStatus = isExpired && dbSession.status === 'Waiting for QR Scan' ? 'QR Expired' : dbSession.status;
+        let effectiveStatus = isExpired && dbSession.status === 'Waiting for QR Scan' ? 'QR Expired' : dbSession.status;
+        // A stored Connected row is NOT proof of live monitoring: report it as Recovering or Disconnected.
+        // The stored row is left untouched so recovery eligibility is preserved (see ConnectionManager.getStatus).
+        const derived = effectiveStatus === 'Connected';
+        if (derived) effectiveStatus = this._isRecoveryInFlight(salespersonId) ? 'Recovering' : 'Disconnected';
         return {
           status: effectiveStatus,
+          derived,
           provider: 'baileys',
           isDemo: false,
-          isRealConnection: dbSession.status === 'Connected',
+          isRealConnection: false,
           qrCode: isExpired ? null : dbSession.qr_code,
           qrExpiresAt: dbSession.qr_expires_at,
           syncStatus: dbSession.sync_status || 'Waiting for device pairing',
           syncProgress: dbSession.sync_progress || null,
-          transportConnected: dbSession.status === 'Connected',
+          transportConnected: false,
           credentialsPersisted: dbSession.status === 'Connected',
           durablyPaired: dbSession.status === 'Connected',
           historySyncCompleted: dbSession.sync_status === 'Synchronization completed',
@@ -2159,11 +2184,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
     }
 
+    // Connected only while the current socket is healthy; otherwise the account is recovering
+    const socketHealthy = Boolean(session.socket) && !session.cancelled;
+    const liveStatus = session.status === 'Connected' && !socketHealthy ? 'Recovering' : session.status;
     return {
-      status: session.status,
+      status: liveStatus,
       provider: 'baileys',
       isDemo: false,
-      isRealConnection: session.isRealConnection,
+      isRealConnection: session.isRealConnection && liveStatus === 'Connected',
       qrCode: session.qrCode,
       qrExpiresAt: session.qrExpiresAt,
       syncStatus: session.syncStatus || 'Waiting for device pairing',
@@ -2220,6 +2248,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @param {string} salespersonId
    */
   async disconnect(salespersonId) {
+    this._leaseRetry.cancel(salespersonId);
     this._cancelPendingDatabaseSync(salespersonId);
     MessageHandler.cancelSalespersonQueues?.(salespersonId, 'admin_disconnect');
     MessageHandler.cancelMediaRecovery?.(salespersonId);
@@ -2241,7 +2270,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
     }
 
-    await WhatsAppSessionModel.markDisconnected(salespersonId);
+    // Owner-aware: releases this worker's lease, or revokes a lease held by another worker so its socket is evicted.
+    await WhatsAppSessionModel.markDisconnected(salespersonId, { localOwnerInstanceId: durableSyncCoordinator.getInstanceId() });
     if (db.getStatus().connected) {
       await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
     }
@@ -2472,15 +2502,56 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * Recovers all active sessions found in PostgreSQL
    * @returns {Promise<{ recovered: number, total: number }>}
    */
+  /**
+   * Retry a lease-blocked recovery with bounded backoff. Never steals a lease: each attempt goes through
+   * the normal atomic acquire, which only succeeds when the lease is expired or owned by this worker.
+   */
+  _scheduleLeaseRetry(salesperson) {
+    const salespersonId = salesperson.id;
+    this._leaseRetry.schedule(salespersonId, 1, async () => {
+      const result = await this._attemptRecovery(salesperson);
+      return result.reason === 'lease_blocked' ? 'blocked' : 'done';
+    });
+  }
+
+  /**
+   * One recovery attempt for one account. Never throws; tracks in-flight state for status reporting.
+   */
+  _isRecoveryInFlight(salespersonId) {
+    return !this._recoveryPassDone || this._recovering.has(salespersonId) || this._leaseRetry.isPending(salespersonId);
+  }
+
+  async _attemptRecovery(salesperson) {
+    const id = salesperson.id;
+    this._recovering.add(id);
+    try {
+      return await this._recoverSessionDetailed(salesperson);
+    } catch {
+      return { outcome: 'failed', reason: 'exception' };
+    } finally {
+      this._recovering.delete(id);
+    }
+  }
+
   async recoverAllSessions() {
     // Persistent live-message spool: replay pending records after restart (no-op when spool is unavailable)
-    MessageHandler.startLiveSpoolReplay();
+    // Background side tasks must never abort the account recovery pass below.
+    try {
+      MessageHandler.startLiveSpoolReplay();
+    } catch (err) {
+      console.warn('[Baileys] Live spool replay notice:', err?.message || err);
+    }
     // Non-blocking startup recovery of durable history/media jobs and expired leases
-    durableSyncCoordinator.recoverOnStartup().catch((err) => {
-      console.warn('[Baileys] Durable startup queue recovery notice:', err.message);
-    });
+    Promise.resolve()
+      .then(() => durableSyncCoordinator.recoverOnStartup())
+      .catch((err) => {
+        console.warn('[Baileys] Durable startup queue recovery notice:', err?.message || err);
+      });
 
-    const activeSessions = await WhatsAppSessionModel.findActiveSessions();
+    const activeSessions = await WhatsAppSessionModel.findActiveSessions().catch((err) => {
+      this._recoveryPassDone = true; // a failed pass must not leave stored Connected rows reporting Recovering forever
+      throw err;
+    });
     if (!activeSessions || activeSessions.length === 0) {
       return { recovered: 0, total: 0 };
     }
@@ -2488,29 +2559,41 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const summary = { eligible: activeSessions.length, attempted: 0, connected: 0, pending: 0, failed: 0, skipped: 0 };
     const skipReasons = {};
     const failReasons = {};
-    for (const session of activeSessions) {
-      const salesperson = {
-        id: session.salesperson_id,
-        name: session.salesperson_name,
-        phone_number: session.salesperson_phone,
-        is_active: session.salesperson_is_active,
-      };
+    // Each account is independent: one failure or slow account never stops the others.
+    await Promise.all(
+      activeSessions.map(async (session) => {
+        const salesperson = {
+          id: session.salesperson_id,
+          name: session.salesperson_name,
+          phone_number: session.salesperson_phone,
+          is_active: session.salesperson_is_active,
+        };
 
-      summary.attempted++;
-      const result = await this._recoverSessionDetailed(salesperson);
-      if (result.outcome === 'connected') summary.connected++;
-      else if (result.outcome === 'pending') summary.pending++;
-      else if (result.outcome === 'skipped') {
-        summary.skipped++;
-        const reason = result.reason || 'unknown';
-        skipReasons[reason] = (skipReasons[reason] || 0) + 1;
-      } else {
-        summary.failed++;
-        const reason = result.reason || 'unknown';
-        failReasons[reason] = (failReasons[reason] || 0) + 1;
-      }
-    }
+        if (!session.salesperson_found || !session.salesperson_is_active || !session.salesperson_not_deleted) {
+          summary.skipped++;
+          skipReasons.salesperson_inactive = (skipReasons.salesperson_inactive || 0) + 1;
+          return;
+        }
 
+        summary.attempted++;
+        const result = await this._attemptRecovery(salesperson);
+        if (result.reason === 'lease_blocked') this._scheduleLeaseRetry(salesperson);
+
+        if (result.outcome === 'connected') summary.connected++;
+        else if (result.outcome === 'pending') summary.pending++;
+        else if (result.outcome === 'skipped') {
+          summary.skipped++;
+          const reason = result.reason || 'unknown';
+          skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+        } else {
+          summary.failed++;
+          const reason = result.reason || 'unknown';
+          failReasons[reason] = (failReasons[reason] || 0) + 1;
+        }
+      })
+    );
+
+    this._recoveryPassDone = true;
     // Privacy-safe: counts and enum-like reason tokens only (no ids, phones, JIDs or names)
     console.log(`[Baileys] Startup recovery summary: ${JSON.stringify({ ...summary, skipReasons, failReasons })}`);
     liveDiag.diag('recovery_summary', summary);
@@ -2529,6 +2612,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * @param {string} salespersonId
    */
   async purgeSession(salespersonId) {
+    this._leaseRetry.cancel(salespersonId);
     this._cancelPendingDatabaseSync(salespersonId);
     removeCoordinator(salespersonId);
     MessageHandler.cancelSalespersonQueues?.(salespersonId, 'session_purged');
@@ -2563,6 +2647,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
    * Graceful shutdown of all active sockets, authentication flush barrier, and bounded queue drain
    */
   async shutdownAll() {
+    this._leaseRetry.cancelAll();
     const activeIds = Array.from(this.activeSessions.keys());
     console.log(`[Baileys] Shutting down ${this.activeSessions.size} active WhatsApp sockets...`);
     for (const [, session] of this.activeSessions.entries()) {

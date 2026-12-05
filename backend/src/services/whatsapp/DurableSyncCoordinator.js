@@ -9,7 +9,7 @@ const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
 const SalespersonModel = require('../../models/salespersonModel');
 const { historySyncQueue } = require('./HistorySyncQueue');
 
-const INSTANCE_ID = `inst_${os.hostname().slice(0, 24)}_${process.pid}_${crypto.randomUUID().slice(0, 6)}`;
+const { INSTANCE_ID } = require('./instanceIdentity');
 
 class DurableSyncCoordinator {
   constructor() {

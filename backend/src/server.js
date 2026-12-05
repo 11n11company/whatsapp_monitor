@@ -51,7 +51,8 @@ async function startServer() {
       }
 
       // Recover active WhatsApp sessions across server restarts
-      await ConnectionManager.recoverSessions().catch((err) => {
+      // Not awaited: recovery runs per account in the background and must never delay boot or shutdown wiring
+      ConnectionManager.recoverSessions().catch((err) => {
         console.error('[ConnectionManager] Session recovery warning:', err.message);
       });
     } else {

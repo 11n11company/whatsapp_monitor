@@ -7,7 +7,8 @@ const config = require('../../config/env');
 const db = require('../../config/db');
 const perfLogger = require('../../utils/perfLogger');
 
-const DEFAULT_WRITER_ID = `writer_${os.hostname().slice(0, 20)}_${process.pid}_${crypto.randomUUID().slice(0, 6)}`;
+// Same identity as the lease owner (whatsapp_sessions.owner_instance_id), so auth writes can be fenced by owner.
+const { INSTANCE_ID: DEFAULT_WRITER_ID } = require('./instanceIdentity');
 const registry = new Map();
 
 /**
@@ -644,6 +645,18 @@ class AuthPersistenceCoordinator {
         return await fn();
       } catch (err) {
         if (err?.code === 'STALE_AUTH_WRITE') throw err;
+        if (err?.code === 'AUTH_OWNERSHIP_UNVERIFIED') {
+          // Lease not currently held: a brief retry, then keep the write for replay after a successful renewal.
+          if (attempt < 2 && !this.isFenced(expectedEpoch, expectedGen, expectedPairedJid)) {
+            attempt++;
+            await new Promise((r) => setTimeout(r, retryDelays[attempt - 1] || 350));
+            continue;
+          }
+          this.deferredOwnershipWrites = this.deferredOwnershipWrites || [];
+          this.deferredOwnershipWrites.push({ fn, epoch: expectedEpoch, gen: expectedGen, pairedJid: expectedPairedJid });
+          this.metrics.ownershipDeferred = (this.metrics.ownershipDeferred || 0) + 1;
+          throw err;
+        }
         const isTransient =
           db.isConnectionError?.(err) ||
           db.isTransientTransactionError?.(err) ||
@@ -680,6 +693,37 @@ class AuthPersistenceCoordinator {
    * Reliable Flush Barrier: flushes pending coalesced creds immediately and awaits
    * completion of all pending serialized auth operations up to timeoutMs.
    */
+  /**
+   * Replay auth writes deferred for ownership, in original order. Called after a successful lease renewal.
+   * A write still refused for ownership is kept (with later writes) for the next renewal. A write from a
+   * superseded socket or rejected as stale (a newer revision already persisted) is dropped and counted.
+   */
+  async retryDeferredOwnership() {
+    const queue = this.deferredOwnershipWrites || [];
+    if (queue.length === 0) return { retried: 0, persisted: 0, requeued: 0, superseded: 0 };
+    this.deferredOwnershipWrites = [];
+    const stats = { retried: queue.length, persisted: 0, requeued: 0, superseded: 0 };
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      if (this.isFenced(item.epoch, item.gen, item.pairedJid)) {
+        stats.superseded++;
+        continue;
+      }
+      try {
+        await item.fn();
+        stats.persisted++;
+      } catch (err) {
+        if (err?.code === 'AUTH_OWNERSHIP_UNVERIFIED') {
+          this.deferredOwnershipWrites.push(...queue.slice(i));
+          stats.requeued = queue.length - i;
+          break;
+        }
+        stats.superseded++;
+      }
+    }
+    return stats;
+  }
+
   async flushAuthState(options = {}) {
     const startAt = Date.now();
     const settings = this.getSettings();

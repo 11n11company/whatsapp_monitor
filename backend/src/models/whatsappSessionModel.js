@@ -1,4 +1,14 @@
 const db = require('../config/db');
+const { INSTANCE_ID } = require('../services/whatsapp/instanceIdentity');
+
+// Fence default: undefined means "this worker" (so omitting the argument cannot bypass fencing);
+// an explicit null means unfenced and is reserved for the authorized admin disconnect path.
+const resolveFence = (fenceOwnerInstanceId) => (fenceOwnerInstanceId === undefined ? INSTANCE_ID : fenceOwnerInstanceId);
+
+// Owner marker written by an admin disconnect of a foreign-owned account. It is never a real worker id,
+// so no worker can renew it; the owner's renewal fails and it evicts. It expires after one lease period (REVOKE_MS).
+const REVOKED_OWNER = 'admin_revoked';
+const REVOKE_MS = 45000;
 
 class WhatsAppSessionModel {
   /**
@@ -163,7 +173,10 @@ class WhatsAppSessionModel {
     syncProgress = null,
     accountEpoch = null,
     pairedJid = undefined,
+    fenceOwnerInstanceId = undefined,
   }) {
+    // Fencing: rejected unless the row is unowned or this worker holds a live lease; a stale accountEpoch is rejected too.
+    const fence = resolveFence(fenceOwnerInstanceId);
     const queryText = `
       INSERT INTO whatsapp_sessions (
         salesperson_id, status, provider, is_demo, qr_code, 
@@ -187,7 +200,15 @@ class WhatsAppSessionModel {
         account_epoch = GREATEST(COALESCE(whatsapp_sessions.account_epoch, 1), COALESCE($13, 1)),
         paired_jid = COALESCE($14, whatsapp_sessions.paired_jid),
         updated_at = CURRENT_TIMESTAMP
-      RETURNING 
+      WHERE (
+        $15::text IS NULL
+        OR whatsapp_sessions.owner_instance_id IS NULL
+        OR (whatsapp_sessions.owner_instance_id = $15::text AND whatsapp_sessions.owner_lease_expires_at > CURRENT_TIMESTAMP)
+      )
+      AND ($13::int IS NULL OR COALESCE(whatsapp_sessions.account_epoch, 1) <= $13::int)
+      -- A stale socket cannot restore Connected after an admin disconnect; reconnects write Connecting first.
+      AND NOT ($2::text = 'Connected' AND whatsapp_sessions.status = 'Disconnected')
+      RETURNING
         id, salesperson_id, status, provider, is_demo, 
         qr_code, qr_expires_at, last_connected_at, last_disconnected_at, 
         error_message, metadata, sync_status, sync_progress,
@@ -209,40 +230,57 @@ class WhatsAppSessionModel {
       syncProgress ? JSON.stringify(syncProgress) : null,
       accountEpoch !== null && accountEpoch !== undefined ? Number(accountEpoch) : null,
       pairedJid === undefined ? null : pairedJid,
+      fence || null,
     ];
 
+    // Returns null (no row touched) when fenced out by a newer owner or epoch.
     const result = await db.query(queryText, params);
-    return result.rows[0];
+    return result.rows[0] || null;
   }
 
-  static async updateStatus(salespersonId, status, errorMessage = null) {
+  static async updateStatus(salespersonId, status, errorMessage = null, fenceOwnerInstanceId = undefined) {
     const queryText = `
       UPDATE whatsapp_sessions
-      SET 
+      SET
         status = $1,
         error_message = $2,
         updated_at = CURRENT_TIMESTAMP
       WHERE salesperson_id = $3
+        AND NOT ($1::text = 'Connected' AND status = 'Disconnected')
+        AND (
+          $4::text IS NULL
+          OR owner_instance_id IS NULL
+          OR (owner_instance_id = $4::text AND owner_lease_expires_at > CURRENT_TIMESTAMP)
+        )
       RETURNING id, salesperson_id, status, provider, is_demo, COALESCE(account_epoch, 1) AS account_epoch, updated_at;
     `;
-    const result = await db.query(queryText, [status, errorMessage, salespersonId]);
+    const result = await db.query(queryText, [status, errorMessage, salespersonId, resolveFence(fenceOwnerInstanceId) || null]);
     return result.rows[0] || null;
   }
 
-  static async updateSyncStatus(salespersonId, syncStatus, syncProgress = null) {
+  static async updateSyncStatus(salespersonId, syncStatus, syncProgress = null, fenceOwnerInstanceId = undefined) {
+    // Progress text is advisory: fenced only against another worker's live lease (lenient on own expiry).
     const queryText = `
       UPDATE whatsapp_sessions
-      SET 
+      SET
         sync_status = $1,
         sync_progress = COALESCE($2, sync_progress),
         updated_at = CURRENT_TIMESTAMP
       WHERE salesperson_id = $3
+        AND (
+          $4::text IS NULL
+          OR owner_instance_id IS NULL
+          OR owner_instance_id = $4::text
+          OR owner_lease_expires_at IS NULL
+          OR owner_lease_expires_at < CURRENT_TIMESTAMP
+        )
       RETURNING id, salesperson_id, status, sync_status, sync_progress, updated_at;
     `;
     const result = await db.query(queryText, [
       syncStatus,
       syncProgress ? JSON.stringify(syncProgress) : null,
       salespersonId,
+      resolveFence(fenceOwnerInstanceId) || null,
     ]);
     return result.rows[0] || null;
   }
@@ -255,34 +293,56 @@ class WhatsAppSessionModel {
         ws.error_message, ws.metadata, ws.sync_status, ws.sync_progress,
         COALESCE(ws.account_epoch, 1) AS account_epoch, ws.paired_jid,
         ws.created_at, ws.updated_at,
-        s.name AS salesperson_name, s.phone_number AS salesperson_phone, s.is_active AS salesperson_is_active
+        s.name AS salesperson_name, s.phone_number AS salesperson_phone,
+        COALESCE(s.is_active, FALSE) AS salesperson_is_active,
+        (s.id IS NOT NULL) AS salesperson_found,
+        (s.deleted_at IS NULL) AS salesperson_not_deleted
       FROM whatsapp_sessions ws
-      JOIN salespersons s ON s.id = ws.salesperson_id
-      WHERE ws.status = 'Connected' 
-        AND s.is_active = TRUE 
-        AND s.deleted_at IS NULL
+      LEFT JOIN salespersons s ON s.id = ws.salesperson_id
+      WHERE ws.status = 'Connected'
       ORDER BY ws.last_connected_at DESC NULLS LAST;
     `;
     const result = await db.query(queryText);
     return result.rows;
   }
 
-  static async markDisconnected(salespersonId) {
+  /**
+   * Authorized admin disconnect.
+   * - Owned by this worker (localOwnerInstanceId) or unowned: lease is released, as before.
+   * - Owned by another live worker: the lease is revoked to REVOKED_OWNER for one lease period. The owning worker's
+   *   next renewal is then refused and it evicts its socket. Its renewal cannot re-take the account.
+   * - Stale lifecycle callers pass fenceOwnerInstanceId: the write is then a no-op unless that worker is the live owner.
+   */
+  static async markDisconnected(salespersonId, { fenceOwnerInstanceId = null, localOwnerInstanceId = null } = {}) {
+    const releasable = `(owner_instance_id IS NULL OR owner_instance_id = $3::text
+          OR owner_lease_expires_at IS NULL OR owner_lease_expires_at < CURRENT_TIMESTAMP)`;
     const queryText = `
       UPDATE whatsapp_sessions
-      SET 
+      SET
         status = 'Disconnected',
         qr_code = NULL,
         qr_expires_at = NULL,
         last_disconnected_at = CURRENT_TIMESTAMP,
         error_message = NULL,
-        owner_instance_id = NULL,
-        owner_lease_expires_at = NULL,
+        owner_instance_id = CASE WHEN ${releasable} THEN NULL ELSE $5::text END,
+        owner_lease_expires_at = CASE WHEN ${releasable} THEN NULL
+          ELSE CURRENT_TIMESTAMP + ($4::bigint * INTERVAL '1 millisecond') END,
         updated_at = CURRENT_TIMESTAMP
       WHERE salesperson_id = $1
+        AND (
+          $2::text IS NULL
+          OR owner_instance_id IS NULL
+          OR (owner_instance_id = $2::text AND owner_lease_expires_at > CURRENT_TIMESTAMP)
+        )
       RETURNING id, salesperson_id, status, provider, is_demo, last_disconnected_at;
     `;
-    const result = await db.query(queryText, [salespersonId]);
+    const result = await db.query(queryText, [
+      salespersonId,
+      fenceOwnerInstanceId || null,
+      localOwnerInstanceId || null,
+      REVOKE_MS,
+      REVOKED_OWNER,
+    ]);
     return result.rows[0] || null;
   }
 }

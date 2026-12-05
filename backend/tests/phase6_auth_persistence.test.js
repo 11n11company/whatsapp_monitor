@@ -69,6 +69,8 @@ async function seedRep(name) {
     provider: 'baileys',
     isDemo: false,
   });
+  // Production auth writes require this worker to hold the account lease; hold it for the test run.
+  await WhatsAppSessionModel.acquireSessionLease(id, require('../src/services/whatsapp/instanceIdentity').INSTANCE_ID, 60 * 60 * 1000);
   return { id, name, phone_number: phone, salespersonId: id, salespersonName: name, salespersonPhone: phone };
 }
 

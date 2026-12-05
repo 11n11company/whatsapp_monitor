@@ -1,4 +1,32 @@
 const db = require('../config/db');
+const { INSTANCE_ID } = require('../services/whatsapp/instanceIdentity');
+
+// Session row read under FOR SHARE so the epoch and lease-owner checks are atomic with the key write.
+const OWNER_EPOCH_SELECT = `SELECT COALESCE(account_epoch, 1) AS account_epoch, owner_instance_id,
+         (owner_lease_expires_at IS NOT NULL AND owner_lease_expires_at > CURRENT_TIMESTAMP) AS owner_live
+       FROM whatsapp_sessions
+       WHERE salesperson_id = $1
+       LIMIT 1
+       FOR SHARE;`;
+
+/**
+ * Auth writes require valid ownership: the writer must hold a live lease on the account.
+ * - Another live owner (including an admin revocation marker): STALE_AUTH_WRITE, never retried.
+ * - Own lease lapsed or no owner: AUTH_OWNERSHIP_UNVERIFIED. The caller defers the write and retries after renewal.
+ * A missing session row is a non-lease-managed account, so there is nothing to fence against.
+ */
+function assertOwnedByWriter(sessionRow, writerId, label) {
+  if (!sessionRow) return;
+  if (sessionRow.owner_live && sessionRow.owner_instance_id === writerId) return;
+  const foreignLive = Boolean(sessionRow.owner_live && sessionRow.owner_instance_id && sessionRow.owner_instance_id !== writerId);
+  const err = new Error(
+    foreignLive
+      ? `Stale auth write rejected for ${label}: account lease is held by another worker.`
+      : `Auth write deferred for ${label}: this worker does not hold a live account lease.`
+  );
+  err.code = foreignLive ? 'STALE_AUTH_WRITE' : 'AUTH_OWNERSHIP_UNVERIFIED';
+  throw err;
+}
 
 class WhatsAppAuthModel {
   /**
@@ -137,18 +165,10 @@ class WhatsAppAuthModel {
     }
     const epochNum = Number(accountEpoch || 1);
     const revNum = Number(revision || 1);
-    const writerStr = writerId ? String(writerId).slice(0, 128) : null;
+    const writerStr = String(writerId || INSTANCE_ID).slice(0, 128);
 
     const runUpsert = async (txClient) => {
-      const sessRes = await db.query(
-        `SELECT COALESCE(account_epoch, 1) AS account_epoch
-         FROM whatsapp_sessions
-         WHERE salesperson_id = $1
-         LIMIT 1
-         FOR SHARE;`,
-        [salespersonId],
-        txClient
-      );
+      const sessRes = await db.query(OWNER_EPOCH_SELECT, [salespersonId], txClient);
       const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
       if (sessionEpoch > epochNum) {
         const staleErr = new Error(
@@ -157,6 +177,7 @@ class WhatsAppAuthModel {
         staleErr.code = 'STALE_AUTH_WRITE';
         throw staleErr;
       }
+      assertOwnedByWriter(sessRes.rows[0], writerStr, keyName);
 
       const result = await db.query(
         `INSERT INTO whatsapp_auth_keys (salesperson_id, key_name, encrypted_payload, account_epoch, revision, writer_id, updated_at)
@@ -210,7 +231,7 @@ class WhatsAppAuthModel {
     const useStrictRevision = accountEpoch !== null && revision !== null;
     const epochNum = Number(accountEpoch || 1);
     const revNum = Number(revision || 1);
-    const writerStr = writerId ? String(writerId).slice(0, 128) : null;
+    const writerStr = String(writerId || INSTANCE_ID).slice(0, 128);
 
     if (upserts.length === 1 && deletes.length === 0 && useStrictRevision) {
       await this.upsertEncryptedKeyWithRevision(salespersonId, upserts[0].keyName, upserts[0].encryptedPayload, {
@@ -222,25 +243,19 @@ class WhatsAppAuthModel {
     }
 
     const wrapped = await db.withTransaction(async (client) => {
-      if (useStrictRevision) {
-        const sessRes = await db.query(
-          `SELECT COALESCE(account_epoch, 1) AS account_epoch
-           FROM whatsapp_sessions
-           WHERE salesperson_id = $1
-           LIMIT 1
-           FOR SHARE;`,
-          [salespersonId],
-          client
+      // Owner fence applies to every batch, including legacy non-revisioned writes.
+      const sessRes = await db.query(OWNER_EPOCH_SELECT, [salespersonId], client);
+      const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
+      if (useStrictRevision && sessionEpoch > epochNum) {
+        const staleErr = new Error(
+          `Stale Signal key batch rejected by session epoch fence (attempted epoch=${epochNum}, active session epoch=${sessionEpoch}).`
         );
-        const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
-        if (sessionEpoch > epochNum) {
-          const staleErr = new Error(
-            `Stale Signal key batch rejected by session epoch fence (attempted epoch=${epochNum}, active session epoch=${sessionEpoch}).`
-          );
-          staleErr.code = 'STALE_AUTH_WRITE';
-          throw staleErr;
-        }
+        staleErr.code = 'STALE_AUTH_WRITE';
+        throw staleErr;
+      }
+      assertOwnedByWriter(sessRes.rows[0], writerStr, 'Signal key batch');
 
+      if (useStrictRevision) {
         // Lock touched salesperson auth rows and verify no newer epoch/revision already committed
         const lockRes = await db.query(
           `SELECT key_name, COALESCE(account_epoch, 1)::bigint AS account_epoch,

@@ -306,9 +306,9 @@ async function testStartupRecoverySummary() {
   // A and B have stored credentials (B is unpaired); C has none at all
   WhatsAppAuthModel.hasCredentials = async (id) => id !== REP_C_ID;
   WhatsAppSessionModel.findActiveSessions = async () => [
-    { salesperson_id: REP_A.id, salesperson_name: REP_A.name, salesperson_phone: PHONE_A, salesperson_is_active: true },
-    { salesperson_id: REP_B.id, salesperson_name: REP_B.name, salesperson_phone: PHONE_B, salesperson_is_active: true },
-    { salesperson_id: '33333333-cccc-4ccc-8ccc-cccccccccccc', salesperson_name: 'Rep C', salesperson_phone: '15550000003', salesperson_is_active: true },
+    { salesperson_id: REP_A.id, salesperson_name: REP_A.name, salesperson_phone: PHONE_A, salesperson_is_active: true, salesperson_found: true, salesperson_not_deleted: true },
+    { salesperson_id: REP_B.id, salesperson_name: REP_B.name, salesperson_phone: PHONE_B, salesperson_is_active: true, salesperson_found: true, salesperson_not_deleted: true },
+    { salesperson_id: '33333333-cccc-4ccc-8ccc-cccccccccccc', salesperson_name: 'Rep C', salesperson_phone: '15550000003', salesperson_is_active: true, salesperson_found: true, salesperson_not_deleted: true },
   ];
   const lines = [];
   const origLog = console.log;
