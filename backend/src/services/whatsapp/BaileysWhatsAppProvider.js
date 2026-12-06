@@ -32,6 +32,10 @@ const MAX_RESTART_REQUIRED_ATTEMPTS = 5;
 // Shared module-level WhatsApp Web version cache & single-flight state across provider instances
 const DEFAULT_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const FALLBACK_VERSION_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes when using fallback
+// WhatsApp Web rejects an outdated client version during the websocket handshake with 405
+const VERSION_REJECTED_STATUS = 405;
+// Bounded wait for a fresh supported-version lookup after a 405 (the normal lookup waits only versionTimeoutMs)
+const FORCED_VERSION_LOOKUP_TIMEOUT_MS = 5000;
 let sharedVersionCache = null;
 let inFlightVersionLookup = null;
 
@@ -81,6 +85,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     this.fallbackVersionCacheTtlMs = options.fallbackVersionCacheTtlMs ?? FALLBACK_VERSION_CACHE_TTL_MS;
     this.sessionLeaseMs = options.sessionLeaseMs ?? null;
     this.versionTimeoutMs = options.versionTimeoutMs ?? 1000;
+    this.forcedVersionTimeoutMs = options.forcedVersionTimeoutMs ?? FORCED_VERSION_LOOKUP_TIMEOUT_MS;
     // Bounded wait for the first history event after open; late history still recovers.
     const envWait = parseInt(process.env.WA_HISTORY_WAIT_TIMEOUT_MS || '', 10);
     this.historyWaitTimeoutMs = options.historyWaitTimeoutMs ?? (Number.isFinite(envWait) && envWait >= 0 ? envWait : 15 * 60 * 1000);
@@ -399,7 +404,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   /**
    * Single-flight remote lookup with timeout & safe Baileys default fallback
    */
-  async _refreshVersionSingleFlight() {
+  async _refreshVersionSingleFlight(timeoutMs = this.versionTimeoutMs) {
     if (this.useSharedVersionCache && inFlightVersionLookup) {
       return inFlightVersionLookup;
     }
@@ -413,13 +418,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       try {
         const versionPromise = Promise.resolve(this.fetchVersionFn());
         const timeoutPromise = new Promise((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error('Version lookup timeout')), this.versionTimeoutMs);
+          timeoutId = setTimeout(() => reject(new Error('Version lookup timeout')), timeoutMs);
         });
 
         const res = await Promise.race([versionPromise, timeoutPromise]);
         const resolvedVersion = Array.isArray(res?.version) ? [...res.version] : getSupportedBaileysFallbackVersion();
         const isRemoteLatest = res?.isLatest !== false && Array.isArray(res?.version);
         const source = isRemoteLatest ? 'remote' : 'baileys_fallback';
+        if (isRemoteLatest) this._lastVersionLookupError = null;
         const ttlMs = isRemoteLatest ? this.versionCacheTtlMs : this.fallbackVersionCacheTtlMs;
         const entry = { version: resolvedVersion, fetchedAt: Date.now(), ttlMs, source };
 
@@ -436,6 +442,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         return resolvedVersion;
       } catch (err) {
         const fallbackVersion = getSupportedBaileysFallbackVersion();
+        this._lastVersionLookupError = String(err?.message || 'unknown').slice(0, 160);
         const entry = {
           version: fallbackVersion,
           fetchedAt: Date.now(),
@@ -504,6 +511,54 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     }
 
     return this._refreshVersionSingleFlight();
+  }
+
+  /** Drops the cached version so the next connect performs a fresh supported-version lookup. */
+  invalidateVersionCache() {
+    sharedVersionCache = null;
+    inFlightVersionLookup = null;
+    this._instanceVersionCache = null;
+    this._inFlightVersionLookup = null;
+    this.cachedVersion = null;
+  }
+
+  /** Source of the cached version: 'remote', 'baileys_fallback', 'baileys_default_fallback' or 'unknown'. */
+  _currentVersionSource() {
+    const entry = this.useSharedVersionCache ? sharedVersionCache : this._instanceVersionCache;
+    return entry?.source || 'unknown';
+  }
+
+  /**
+   * Handles a 405 close (WhatsApp rejected the client version): invalidates the cache, performs one bounded fresh lookup
+   * and reports whether a newer supported version exists. Returns true when there is none, so the reconnect path
+   * stops instead of repeating an identical rejected attempt.
+   */
+  async _handleVersionRejected(sessionContext, salespersonId) {
+    const rejectedKey = sessionContext.lastVersionKey || null;
+    if (!sessionContext.rejectedVersionKeys) sessionContext.rejectedVersionKeys = new Set();
+    if (rejectedKey) sessionContext.rejectedVersionKeys.add(rejectedKey);
+
+    this.invalidateVersionCache();
+    let freshVersion = null;
+    try {
+      freshVersion = await this._refreshVersionSingleFlight(this.forcedVersionTimeoutMs);
+    } catch {
+      freshVersion = null;
+    }
+    const freshKey = Array.isArray(freshVersion) ? freshVersion.join('.') : null;
+    const source = this._currentVersionSource();
+    const noNewVersion = !freshKey || source !== 'remote' || sessionContext.rejectedVersionKeys.has(freshKey);
+
+    perfLogger.logPerf('wa.connection.rejected_405', {
+      salespersonId,
+      statusCode: VERSION_REJECTED_STATUS,
+      rejectedVersion: rejectedKey,
+      selectedVersion: freshKey,
+      versionSource: source,
+      versionLookupError: this._lastVersionLookupError || null,
+      noNewVersion,
+    });
+    return noNewVersion;
   }
 
   supportsQRRefresh() {
@@ -1305,6 +1360,14 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         return;
       }
 
+      sessionContext.lastVersionKey = version.join('.');
+      sessionContext.socketSpawnedAt = Date.now();
+      perfLogger.logPerf('wa.socket.version_selected', {
+        salespersonId,
+        selectedVersion: sessionContext.lastVersionKey,
+        versionSource: this._currentVersionSource(),
+      });
+
       const historyPolicy = this.getHistorySocketConfig();
       const socket = this.makeSocketFn({
         version,
@@ -1625,6 +1688,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         perfLogger.logPerf('wa.qr.generated', {
           salespersonId,
           qrGenDurationMs: qrEventAt - (sessionContext.perfTimings.connectRequestedAt || qrEventAt),
+          qrFromSpawnMs: sessionContext.socketSpawnedAt ? qrEventAt - sessionContext.socketSpawnedAt : null,
         });
       }
 
@@ -1803,6 +1867,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       const shouldReconnect = !isLoggedOut;
 
       console.log(`[Baileys][${opaqueAccountId(salespersonId)}] Connection closed. StatusCode: ${statusCode}. Reconnectable: ${shouldReconnect}`);
+
+      // 405: WhatsApp rejected this client version. Refresh once; stop identical retries when no newer version exists.
+      const versionRejectedNoUpgrade = statusCode === VERSION_REJECTED_STATUS && !isLoggedOut
+        ? await this._handleVersionRejected(sessionContext, salespersonId)
+        : false;
 
       if (isLoggedOut) {
         // Confirmed logout on device: purge session credentials
@@ -2036,6 +2105,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
         sessionContext.transportConnected = false;
 
+        if (versionRejectedNoUpgrade) {
+          sessionContext.reconnectAttempts = MAX_RECONNECT_ATTEMPTS; // exhaust immediately; paired accounts still get D-11 recovery
+        }
         if (sessionContext.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
           sessionContext.reconnectAttempts += 1;
           liveDiag.diag('reconnect_scheduled', { sp: sessionContext.salespersonId, reconnectAttempt: sessionContext.reconnectAttempts });
@@ -2069,7 +2141,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             sessionContext.message = 'QR code expired. Please refresh to pair.';
           } else {
             sessionContext.status = 'Error';
-            sessionContext.message = 'Connection attempt timed out. Please click Refresh QR Code to retry.';
+            sessionContext.message = statusCode === VERSION_REJECTED_STATUS
+              ? 'WhatsApp rejected this client version (405) and no newer supported version was found. Retry later or refresh the QR code.'
+              : 'Connection attempt timed out. Please click Refresh QR Code to retry.';
           }
 
           perfLogger.logPerf('wa.connection.error', {
