@@ -63,8 +63,23 @@ function validatePhoneNumber(phone) {
   };
 }
 
+/**
+ * Strict phone extraction from a WhatsApp PN JID. Returns "+<digits>" only for individual phone-number JIDs
+ * (`<digits>[:device]@s.whatsapp.net` or `<digits>@c.us`). Groups (`...@g.us`), LIDs (`...@lid`), broadcasts,
+ * status and any other suffix return null, so a bare group identifier such as `1234-5678@g.us` can never
+ * become a phone number. Never derives a phone from an unverified or raw LID.
+ * @param {string} jid
+ * @returns {string|null}
+ */
+function phoneFromPnJid(jid) {
+  if (typeof jid !== 'string') return null;
+  const match = /^(\d{6,15})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/.exec(jid.trim());
+  return match ? `+${match[1]}` : null;
+}
+
 module.exports = {
   normalizePhoneNumber,
   validatePhoneNumber,
+  phoneFromPnJid,
 };
 

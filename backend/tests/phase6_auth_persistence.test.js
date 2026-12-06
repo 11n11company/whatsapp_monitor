@@ -318,7 +318,8 @@ async function runTests() {
 
       // Test flush error surfacing when DB fails
       const origUpsert = WhatsAppAuthModel.upsertEncryptedKey;
-      WhatsAppAuthModel.upsertEncryptedKey = async () => { throw new Error('Simulated DB commit failure'); };
+      const origBatch = WhatsAppAuthModel.applyKeyMutationsBatch;
+      WhatsAppAuthModel.applyKeyMutationsBatch = async () => { throw new Error('Simulated DB commit failure'); };
       cAuth.coordinator.configure({ maxRetries: 0 });
       try {
         cAuth.state.creds.accountSyncCounter = 201;
@@ -332,7 +333,7 @@ async function runTests() {
         await failSave.catch(() => {});
         assert('20. flushAuthState surfaces persistence errors explicitly (no silent success)', flushErrored);
       } finally {
-        WhatsAppAuthModel.upsertEncryptedKey = origUpsert;
+        WhatsAppAuthModel.applyKeyMutationsBatch = origBatch;
       }
 
       // 21 & 22: 515 restartRequired flush barrier & zero 2000ms delay
@@ -373,16 +374,17 @@ async function runTests() {
       fAuth.state.creds.me = { id: '15556667777@s.whatsapp.net' };
       await fAuth.saveCreds();
 
-      const origUpsert = WhatsAppAuthModel.upsertEncryptedKey;
+      // Creds are written through applyKeyMutationsBatch (Phase 16D), so the faults are injected there.
+      const origBatch = WhatsAppAuthModel.applyKeyMutationsBatch;
       let transientAttempts = 0;
-      WhatsAppAuthModel.upsertEncryptedKey = async (sid, k, p) => {
+      WhatsAppAuthModel.applyKeyMutationsBatch = async (sid, opts) => {
         transientAttempts++;
         if (transientAttempts <= 2) {
           const e = new Error('Simulated ECONNRESET');
           e.code = 'ECONNRESET';
           throw e;
         }
-        return origUpsert.call(WhatsAppAuthModel, sid, k, p);
+        return origBatch.call(WhatsAppAuthModel, sid, opts);
       };
       fAuth.state.creds.accountSyncCounter = 10;
       await fAuth.saveCreds();
@@ -391,7 +393,7 @@ async function runTests() {
       );
 
       // Exhaustion keeps old DB payload intact
-      WhatsAppAuthModel.upsertEncryptedKey = async () => {
+      WhatsAppAuthModel.applyKeyMutationsBatch = async () => {
         const e = new Error('Simulated persistent ETIMEDOUT');
         e.code = 'ETIMEDOUT';
         throw e;
@@ -403,7 +405,7 @@ async function runTests() {
       } catch {
         exhaustedErr = true;
       } finally {
-        WhatsAppAuthModel.upsertEncryptedKey = origUpsert;
+        WhatsAppAuthModel.applyKeyMutationsBatch = origBatch;
       }
       assert('26 & 50. DB retry exhaustion throws cleanly & never marks failed creds durable',
         exhaustedErr && fAuth.getMetrics().persistenceFailures >= 1

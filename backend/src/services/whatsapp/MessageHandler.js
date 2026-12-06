@@ -4,6 +4,7 @@ const baileys = require('@whiskeysockets/baileys');
 const config = require('../../config/env');
 const db = require('../../config/db');
 const { opaqueId } = require('../../utils/privacy');
+const { phoneFromPnJid } = require('../../utils/phoneUtils');
 const CustomerModel = require('../../models/customerModel');
 const ConversationModel = require('../../models/conversationModel');
 const MessageModel = require('../../models/messageModel');
@@ -385,11 +386,13 @@ function trackProcessedKey(key) {
  */
 function extractCleanPhone(jid) {
   if (!jid || typeof jid !== 'string') return null;
-  if (jid.endsWith('@g.us') || jid.endsWith('@lid') || jid.endsWith('@broadcast') || jid.startsWith('status@')) {
-    return null;
-  }
-  const digits = jid.replace('@s.whatsapp.net', '').replace('@c.us', '').replace(/[^0-9]/g, '');
-  if (!digits || digits.length < 6 || digits.length > 20) return null;
+  // Any JID-shaped value must be a verified individual PN JID (groups, LIDs, broadcasts, status all rejected)
+  if (jid.includes('@')) return phoneFromPnJid(jid);
+  // Bare phone-number strings (e.g. contact.phoneNumber "+91 77369 16485") are accepted only if they are phone-shaped
+  const trimmed = jid.trim();
+  if (!/^\+?[\d\s\-()]+$/.test(trimmed)) return null;
+  const digits = trimmed.replace(/[^0-9]/g, '');
+  if (digits.length < 6 || digits.length > 15) return null;
   return `+${digits}`;
 }
 

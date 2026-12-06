@@ -9,6 +9,7 @@
 const db = require('../../config/db');
 const CustomerModel = require('../../models/customerModel');
 const ConversationModel = require('../../models/conversationModel');
+const { phoneFromPnJid } = require('../../utils/phoneUtils');
 
 const APPROVAL_TOKEN = 'CONSOLIDATE-VERIFIED-DUPLICATES';
 
@@ -192,9 +193,11 @@ async function reconcileInTx(client, salespersonId, lidJids = null) {
 
 /** Late verified mapping: reconcile that LID in its own transaction. Returns merges for SSE after commit. */
 async function reconcileLidMapping(salespersonId, lidJid, phoneJid) {
+  // Only a verified individual PN JID can justify a merge (never a group JID or raw LID)
+  const phone = phoneFromPnJid(phoneJid);
+  if (!phone) return [];
   const { result } = await db.withTransaction(async (client) => {
-    const digits = String(phoneJid || '').replace(/@.*$/, '').replace(/[^0-9]/g, '');
-    await CustomerModel.acquireIdentityLocks(client, salespersonId, [`jid:${lidJid}`, `jid:${phoneJid}`, digits ? `phone:+${digits}` : null]);
+    await CustomerModel.acquireIdentityLocks(client, salespersonId, [`jid:${lidJid}`, `jid:${phoneJid}`, `phone:${phone}`]);
     return reconcileInTx(client, salespersonId, [lidJid]);
   });
   return result;

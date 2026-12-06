@@ -260,6 +260,16 @@ class AuthPersistenceCoordinator {
   }
 
   /**
+   * A failed or fenced critical/flush write must never leave the last successful verification in place:
+   * otherwise health reports durable pairing and an identical retry is skipped as a duplicate.
+   */
+  _markCredsNotDurable() {
+    this.durableCredsVerified = false;
+    this.durableCredsDigest = null;
+    this.durableCredsCriticalSig = null;
+  }
+
+  /**
    * Invalidate all in-flight and queued coalesced auth writes (e.g. logout, purge, reset, account change).
    */
   invalidate(reason = 'invalidated') {
@@ -320,6 +330,7 @@ class AuthPersistenceCoordinator {
 
     const runTask = async () => {
       this.metrics.totalWaitMs += Date.now() - enqueueAt;
+      this.lastQueueWaitMs = Date.now() - enqueueAt; // queue wait of the task now starting (serialized per account)
       try {
         if (this.isFenced(expectedEpoch, expectedGen, expectedPairedJid)) {
           this.metrics.staleWritesRejected++;
@@ -429,21 +440,26 @@ class AuthPersistenceCoordinator {
 
       const writePromise = this.enqueueSerialized(
         async () => {
-          await this._executeWithRetry(
-            () => persistCredsFn({
-              creds,
-              jsonString,
-              digest,
-              accountEpoch: myEpoch,
-              revision: myRev,
-              writerId: this.writerId,
-              critical: true,
-            }),
-            settings,
-            reqEpoch,
-            reqGen,
-            reqPairedJid
-          );
+          try {
+            await this._executeWithRetry(
+              () => persistCredsFn({
+                creds,
+                jsonString,
+                digest,
+                accountEpoch: myEpoch,
+                revision: myRev,
+                writerId: this.writerId,
+                critical: true,
+              }),
+              settings,
+              reqEpoch,
+              reqGen,
+              reqPairedJid
+            );
+          } catch (err) {
+            this._markCredsNotDurable();
+            throw err;
+          }
           this.durableCredsDigest = digest;
           this.durableCredsEpoch = reqEpoch;
           this.durableCredsCriticalSig = extractCriticalCredsSignature(creds);
@@ -542,24 +558,30 @@ class AuthPersistenceCoordinator {
       async () => {
         if (this.isFenced(batch.epoch, batch.socketGeneration, batch.pairedJid)) {
           this.metrics.staleWritesRejected++;
+          this._markCredsNotDurable();
           const staleErr = new Error('Coalesced creds write fenced before execution.');
           staleErr.code = 'STALE_AUTH_WRITE';
           throw staleErr;
         }
-        await this._executeWithRetry(
-          () => batch.persistCredsFn({
-            jsonString: batch.credsJson,
-            digest: batch.digest,
-            accountEpoch: batch.accountEpoch || this.accountEpoch,
-            revision: batch.revision,
-            writerId: this.writerId,
-            critical: false,
-          }),
-          settings,
-          batch.epoch,
-          batch.socketGeneration,
-          batch.pairedJid
-        );
+        try {
+          await this._executeWithRetry(
+            () => batch.persistCredsFn({
+              jsonString: batch.credsJson,
+              digest: batch.digest,
+              accountEpoch: batch.accountEpoch || this.accountEpoch,
+              revision: batch.revision,
+              writerId: this.writerId,
+              critical: false,
+            }),
+            settings,
+            batch.epoch,
+            batch.socketGeneration,
+            batch.pairedJid
+          );
+        } catch (err) {
+          this._markCredsNotDurable();
+          throw err;
+        }
         this.durableCredsDigest = batch.digest;
         this.durableCredsEpoch = batch.epoch;
         this.durableCredsCriticalSig = batch.criticalSig;

@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const { phoneFromPnJid } = require('../utils/phoneUtils');
 
 /**
  * Validates and sanitizes a potential display name.
@@ -184,9 +185,8 @@ class CustomerModel {
    * already owns that phone. Never merges rows; ambiguous cases are left for later consolidation.
    */
   static async attachLateLidMapping(salespersonId, lidJid, phoneJid, client = null) {
-    const digits = String(phoneJid || '').replace(/@.*$/, '').replace(/[^0-9]/g, '');
-    if (!digits) return 0;
-    const phone = `+${digits}`;
+    const phone = phoneFromPnJid(phoneJid);
+    if (!phone) return 0;
     const result = await db.query(
       `UPDATE customers c
           SET phone_number = $3::varchar, updated_at = CURRENT_TIMESTAMP
@@ -692,9 +692,11 @@ class CustomerModel {
   static async storeLidMapping(salespersonId, lidJid, phoneJid) {
     if (!salespersonId || !lidJid || !phoneJid) return;
     try {
-      const digits = String(phoneJid).replace(/@.*$/, '').replace(/[^0-9]/g, '');
+      const phone = phoneFromPnJid(phoneJid);
+      // Only verified individual PN JIDs may be stored as an LID->phone mapping (never groups, never raw LIDs)
+      if (!phone) return;
       await db.withTransaction(async (client) => {
-        await this.acquireIdentityLocks(client, salespersonId, [`jid:${lidJid}`, digits ? `phone:+${digits}` : null]);
+        await this.acquireIdentityLocks(client, salespersonId, [`jid:${lidJid}`, phone ? `phone:${phone}` : null]);
         const queryText = `
           INSERT INTO lid_mappings (salesperson_id, lid_jid, phone_jid, updated_at)
           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)

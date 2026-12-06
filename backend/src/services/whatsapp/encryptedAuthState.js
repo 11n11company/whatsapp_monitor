@@ -292,12 +292,25 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
 
     // When PostgreSQL is present, enforce monotonic DB fencing BEFORE committing local cache so stale writers fail closed
     if (salespersonId) {
-      await WhatsAppAuthModel.upsertEncryptedKey(salespersonId, safeKey, encryptedBuffer, {
+      // Same single-statement path as Signal key batches (migration 013). Fencing and the stale/deferred error codes match
+      // the former single-key transaction; without migration 013 the model falls back to that transaction.
+      const queueWaitMs = coordinator.lastQueueWaitMs ?? null;
+      const dbStartAt = Date.now();
+      const dbRes = await WhatsAppAuthModel.applyKeyMutationsBatch(salespersonId, {
+        upserts: [{ keyName: safeKey, encryptedPayload: encryptedBuffer }],
+        deletes: [],
         accountEpoch: targetEpoch,
         revision: targetRev,
         writerId,
       });
       coordinator.metrics.dbWrites++;
+      // Privacy-safe: dbPath, timings and queue state only. Never credential contents.
+      perfLogger.logPerf('wa.auth.creds_db', {
+        dbPath: dbRes?.dbPath || 'unknown',
+        dbMs: Date.now() - dbStartAt,
+        queueWaitMs,
+        queueDepth: coordinator.pendingChainCount,
+      });
     }
 
     if (diskAvailable) {
