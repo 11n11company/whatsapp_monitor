@@ -41,12 +41,12 @@ async function run() {
   r = await nameOf(c1.id);
   assert('saved contact rename is applied', r.display_name === 'Ravi Kumar');
 
-  // Profile name fills a placeholder; a later profile name may update a profile name
+  // Approved policy: an existing meaningful profile name is preserved; a later profile name does not replace it
   const j2 = `${D}2@s.whatsapp.net`;
   const c2 = await up(A, j2, 'Profile One', 'profile', `+${D}2`);
   await up(A, j2, 'Profile Two', 'profile', `+${D}2`);
   r = await nameOf(c2.id);
-  assert('profile name updates a profile name', r.display_name === 'Profile Two' && r.display_name_source === 'profile');
+  assert('profile name does not overwrite an existing profile name', r.display_name === 'Profile One' && r.display_name_source === 'profile');
   await up(A, j2, 'Saved Two', 'contact', `+${D}2`);
   r = await nameOf(c2.id);
   assert('saved contact replaces a profile name', r.display_name === 'Saved Two' && r.display_name_source === 'contact');

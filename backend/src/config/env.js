@@ -1,4 +1,5 @@
 const dotenv = require('dotenv');
+const fs = require('fs');
 const path = require('path');
 
 // Load environment variables from .env file (support both root and backend directory)
@@ -27,6 +28,44 @@ function parseDatabaseUrl(rawUrl) {
 }
 
 const parsedDbUrl = parseDatabaseUrl(process.env.DATABASE_URL);
+
+/**
+ * PostgreSQL TLS (D-20). Verified when a CA is supplied (DB_SSL_CA_FILE or DB_SSL_CA, PEM) or when
+ * DB_SSL_REJECT_UNAUTHORIZED=true (system trust store). An unreadable CA file throws: no silent fallback.
+ * Without either, the legacy unverified connection is kept for existing deployments and is reported as unverified.
+ */
+function buildDbSsl() {
+  const enabled =
+    process.env.DB_SSL === 'true' ||
+    Boolean(parsedDbUrl?.sslRequired) ||
+    Boolean(process.env.DATABASE_URL && (process.env.DATABASE_URL.includes('supabase') || process.env.DATABASE_URL.includes('sslmode=require'))) ||
+    Boolean(process.env.DB_HOST && (process.env.DB_HOST.includes('supabase') || process.env.DB_HOST.includes('pooler')));
+  if (!enabled) return { ssl: false, verified: null };
+  if (process.env.DB_SSL_CA_FILE) {
+    let ca;
+    try {
+      ca = fs.readFileSync(process.env.DB_SSL_CA_FILE, 'utf8');
+    } catch {
+      throw new Error('[Config] DB_SSL_CA_FILE is set but cannot be read. Refusing to fall back to unverified TLS.');
+    }
+    return { ssl: { ca, rejectUnauthorized: true }, verified: true };
+  }
+  if (process.env.DB_SSL_CA) {
+    return { ssl: { ca: process.env.DB_SSL_CA.replace(/\\n/g, String.fromCharCode(10)), rejectUnauthorized: true }, verified: true };
+  }
+  if (process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true') {
+    return { ssl: { rejectUnauthorized: true }, verified: true };
+  }
+  return { ssl: { rejectUnauthorized: false }, verified: false };
+}
+const dbSsl = buildDbSsl();
+
+// Production never falls back to built-in secrets. Development/test keep convenience defaults.
+const IS_PRODUCTION = (process.env.NODE_ENV || 'development') === 'production';
+const DEV_JWT_SECRET = 'dev_jwt_secret_whatsapp_monitor_phase1';
+const DEV_SESSION_KEY = 'whatsapp_monitor_aes_256_gcm_session_key_secret_2025';
+const DEV_ADMIN_PASSWORD = 'Admin@WhatsApp2025!';
+const MIN_SECRET_LENGTH = 32;
 
 const VALID_HISTORY_SYNC_MODES = ['recent', 'compatibility'];
 
@@ -108,7 +147,6 @@ function parseQueueConfig() {
     historyQueueHighWaterPct: highWaterPct,
     historyQueueLowWaterPct: lowWaterPct,
     historyStarvationMaxWaitMs: parseIntInRange('WA_HISTORY_STARVATION_MAX_WAIT_MS', 5000, 200, 60000),
-    historyLiveYieldMs: parseIntInRange('WA_HISTORY_LIVE_YIELD_MS', 10, 0, 500),
     mediaWorkerConcurrency: parseIntInRange('WA_MEDIA_WORKER_CONCURRENCY', 2, 1, 8),
     mediaQueueMaxJobs: parseIntInRange('WA_MEDIA_QUEUE_MAX_JOBS', 500, 10, 10000),
     mediaDownloadTimeoutMs: parseIntInRange('WA_MEDIA_DOWNLOAD_TIMEOUT_MS', 15000, 500, 120000),
@@ -160,7 +198,7 @@ const config = {
   port: parseInt(process.env.PORT || '5000', 10),
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
   jwt: {
-    secret: process.env.JWT_SECRET || 'dev_jwt_secret_whatsapp_monitor_phase1',
+    secret: process.env.JWT_SECRET || (IS_PRODUCTION ? '' : DEV_JWT_SECRET),
     expiresIn: process.env.JWT_EXPIRES_IN || '24h',
   },
   db: {
@@ -168,26 +206,18 @@ const config = {
     port: parsedDbUrl?.port || parseInt(process.env.DB_PORT || '5432', 10),
     database: parsedDbUrl?.database || process.env.DB_NAME || 'whatsapp_monitor',
     user: parsedDbUrl?.user || process.env.DB_USER || 'postgres',
-    password: parsedDbUrl?.password || process.env.DB_PASSWORD || 'postgres',
-    ssl:
-      process.env.DB_SSL === 'true' ||
-      parsedDbUrl?.sslRequired ||
-      (process.env.DATABASE_URL &&
-        (process.env.DATABASE_URL.includes('supabase') ||
-          process.env.DATABASE_URL.includes('sslmode=require'))) ||
-      (process.env.DB_HOST &&
-        (process.env.DB_HOST.includes('supabase') || process.env.DB_HOST.includes('pooler')))
-        ? { rejectUnauthorized: false }
-        : false,
+    password: parsedDbUrl?.password || process.env.DB_PASSWORD || (IS_PRODUCTION ? '' : 'postgres'),
+    ssl: dbSsl.ssl,
+    sslVerified: dbSsl.verified,
     url: process.env.DATABASE_URL || null,
   },
   adminSeed: {
     username: process.env.ADMIN_USERNAME || 'admin',
-    password: process.env.ADMIN_PASSWORD || 'Admin@WhatsApp2025!',
+    password: process.env.ADMIN_PASSWORD || (IS_PRODUCTION ? '' : DEV_ADMIN_PASSWORD),
     email: process.env.ADMIN_EMAIL || 'admin@whatsappmonitor.local',
     fullName: process.env.ADMIN_FULL_NAME || 'Super Admin',
   },
-  sessionEncryptionKey: process.env.SESSION_ENCRYPTION_KEY || 'whatsapp_monitor_aes_256_gcm_session_key_secret_2025',
+  sessionEncryptionKey: process.env.SESSION_ENCRYPTION_KEY || (IS_PRODUCTION ? '' : DEV_SESSION_KEY),
   whatsappProvider: process.env.WHATSAPP_PROVIDER || 'baileys',
   historySyncDays: Math.max(1, Math.round(historySyncConfig.hours / 24)),
   historySync: historySyncConfig,
@@ -198,28 +228,43 @@ const config = {
   parseAuthPersistenceConfig,
   validateProductionConfig: () => {
     const issues = [];
-    if (config.env === 'production') {
-      const insecureJwtSecrets = [
-        'dev_jwt_secret_whatsapp_monitor_phase1',
-        'whatsapp_monitor_jwt_secret_dev_key_phase1_testing_only_2025',
-      ];
-      if (insecureJwtSecrets.includes(config.jwt.secret) || config.jwt.secret.length < 32) {
-        issues.push('JWT_SECRET must be set to a secure random string of at least 32 characters in production.');
-      }
+    if (config.env !== 'production') return issues;
 
-      const insecureSessionKeys = [
-        'whatsapp_monitor_aes_256_gcm_session_key_secret_2025',
-      ];
-      if (insecureSessionKeys.includes(config.sessionEncryptionKey) || config.sessionEncryptionKey.length < 32) {
-        issues.push('SESSION_ENCRYPTION_KEY must be set to a unique, secure 32+ character key in production.');
-      }
+    const insecureJwtSecrets = [DEV_JWT_SECRET, 'whatsapp_monitor_jwt_secret_dev_key_phase1_testing_only_2025'];
+    if (!config.jwt.secret) {
+      issues.push('JWT_SECRET is missing. Set a secure random string of at least 32 characters.');
+    } else if (insecureJwtSecrets.includes(config.jwt.secret) || config.jwt.secret.length < MIN_SECRET_LENGTH) {
+      issues.push('JWT_SECRET is default or shorter than 32 characters. Set a secure random value.');
+    }
 
-      if (config.adminSeed.password === 'Admin@WhatsApp2025!') {
-        issues.push('ADMIN_PASSWORD must be changed from default before production use.');
-      }
+    if (!config.sessionEncryptionKey) {
+      issues.push('SESSION_ENCRYPTION_KEY is missing. Set a unique secure key of at least 32 characters.');
+    } else if (config.sessionEncryptionKey === DEV_SESSION_KEY || config.sessionEncryptionKey.length < MIN_SECRET_LENGTH) {
+      issues.push('SESSION_ENCRYPTION_KEY is default or shorter than 32 characters. Set a unique secure key.');
+    }
+
+    if (!config.adminSeed.password) {
+      issues.push('ADMIN_PASSWORD is missing. Set an initial admin password before production use.');
+    } else if (config.adminSeed.password === DEV_ADMIN_PASSWORD) {
+      issues.push('ADMIN_PASSWORD is the built-in default. Change it before production use.');
+    }
+
+    if (!parsedDbUrl?.password && !process.env.DB_PASSWORD) {
+      issues.push('Database password is missing. Set DATABASE_URL with credentials or DB_PASSWORD.');
     }
     return issues;
   },
+  /** Throws before any listener or worker starts when production secrets are missing, default or weak. */
+  assertProductionConfig: () => {
+    const issues = config.validateProductionConfig();
+    if (issues.length > 0) {
+      const err = new Error(`Refusing to start in production: ${issues.join(' ')}`);
+      err.code = 'PRODUCTION_CONFIG_INVALID';
+      throw err;
+    }
+    return true;
+  },
+  isProduction: IS_PRODUCTION,
 };
 
 module.exports = config;

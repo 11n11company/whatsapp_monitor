@@ -9,6 +9,25 @@ const OWNER_EPOCH_SELECT = `SELECT COALESCE(account_epoch, 1) AS account_epoch, 
        LIMIT 1
        FOR SHARE;`;
 
+// Strict revision path: owner row and key locks in ONE round trip (both inside the caller's transaction).
+const OWNER_AND_KEY_LOCK_SQL = `
+  WITH owner AS (
+    SELECT COALESCE(account_epoch, 1) AS account_epoch, owner_instance_id,
+           (owner_lease_expires_at IS NOT NULL AND owner_lease_expires_at > CURRENT_TIMESTAMP) AS owner_live
+    FROM whatsapp_sessions
+    WHERE salesperson_id = $1
+    LIMIT 1
+    FOR SHARE
+  ),
+  locked AS (
+    SELECT key_name, COALESCE(account_epoch, 1)::bigint AS account_epoch, COALESCE(revision, 1)::bigint AS revision
+    FROM whatsapp_auth_keys
+    WHERE salesperson_id = $1 AND key_name = ANY($2::varchar[])
+    FOR UPDATE
+  )
+  SELECT (SELECT COALESCE(json_agg(owner), '[]'::json) FROM owner) AS owner_rows,
+         (SELECT COALESCE(json_agg(locked), '[]'::json) FROM locked) AS locked_rows;`;
+
 /**
  * Auth writes require valid ownership: the writer must hold a live lease on the account.
  * - Another live owner (including an admin revocation marker): STALE_AUTH_WRITE, never retried.
@@ -244,8 +263,18 @@ class WhatsAppAuthModel {
 
     const wrapped = await db.withTransaction(async (client) => {
       // Owner fence applies to every batch, including legacy non-revisioned writes.
-      const sessRes = await db.query(OWNER_EPOCH_SELECT, [salespersonId], client);
-      const sessionEpoch = Number(sessRes.rows[0]?.account_epoch || 1);
+      // Strict path: owner row and key locks come from one statement; legacy path reads the owner only.
+      const lockNames = ['creds', ...upserts.map((u) => u.keyName), ...deletes];
+      let ownerRow;
+      let lockedRows = [];
+      if (useStrictRevision) {
+        const combined = await db.query(OWNER_AND_KEY_LOCK_SQL, [salespersonId, lockNames], client);
+        ownerRow = combined.rows[0]?.owner_rows?.[0];
+        lockedRows = combined.rows[0]?.locked_rows || [];
+      } else {
+        ownerRow = (await db.query(OWNER_EPOCH_SELECT, [salespersonId], client)).rows[0];
+      }
+      const sessionEpoch = Number(ownerRow?.account_epoch || 1);
       if (useStrictRevision && sessionEpoch > epochNum) {
         const staleErr = new Error(
           `Stale Signal key batch rejected by session epoch fence (attempted epoch=${epochNum}, active session epoch=${sessionEpoch}).`
@@ -253,22 +282,13 @@ class WhatsAppAuthModel {
         staleErr.code = 'STALE_AUTH_WRITE';
         throw staleErr;
       }
-      assertOwnedByWriter(sessRes.rows[0], writerStr, 'Signal key batch');
+      assertOwnedByWriter(ownerRow, writerStr, 'Signal key batch');
 
       if (useStrictRevision) {
         // Lock touched salesperson auth rows and verify no newer epoch/revision already committed
-        const lockRes = await db.query(
-          `SELECT key_name, COALESCE(account_epoch, 1)::bigint AS account_epoch,
-                  COALESCE(revision, 1)::bigint AS revision
-           FROM whatsapp_auth_keys
-           WHERE salesperson_id = $1 AND key_name = ANY($2::varchar[])
-           FOR UPDATE;`,
-          [salespersonId, ['creds', ...upserts.map((u) => u.keyName), ...deletes]],
-          client
-        );
         let existingEpoch = 0;
         let existingRev = 0;
-        for (const r of lockRes.rows || []) {
+        for (const r of lockedRows) {
           const e = Number(r.account_epoch || 1);
           const rev = Number(r.revision || 1);
           if (e > existingEpoch || (e === existingEpoch && rev > existingRev)) {

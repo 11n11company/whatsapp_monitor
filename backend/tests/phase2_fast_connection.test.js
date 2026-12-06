@@ -36,6 +36,7 @@ const BaileysWhatsAppProvider = require('../src/services/whatsapp/BaileysWhatsAp
 const ConnectionManager = require('../src/services/whatsapp/ConnectionManager');
 const MessageHandler = require('../src/services/whatsapp/MessageHandler');
 const WhatsAppSessionModel = require('../src/models/whatsappSessionModel');
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
 const WhatsAppAuthModel = require('../src/models/whatsappAuthModel');
 const SalespersonModel = require('../src/models/salespersonModel');
 const MessageModel = require('../src/models/messageModel');
@@ -103,7 +104,10 @@ function makeFakeAuthFactory({ initiallyPaired = false, onInit = null, onSaveCre
 
 async function seedMockSalesperson(name = 'Phase2 Test Rep') {
   const phone = `+1555${Math.floor(1000000 + Math.random() * 9000000)}`;
-  return SalespersonModel.create({ name, phoneNumber: phone });
+  const rep = await SalespersonModel.create({ name, phoneNumber: phone });
+  // Authorized fixture: this worker holds the account lease before any message is persisted for it
+  await acquireFixtureLease(rep.id);
+  return rep;
 }
 
 async function runPhase2Tests() {
@@ -476,6 +480,9 @@ async function runPhase2Tests() {
     // ======================================================================
     // 19 & 20. Existing 72h History Sync & Live Incoming/Outgoing Regressions
     // ======================================================================
+    // shutdownAll() releases this worker's lease (production behavior). Re-acquire it through the normal path
+    // before simulating authorized persistence.
+    await acquireFixtureLease(spA.id);
     const repCtx = { salespersonId: spA.id, salespersonName: spA.name, salespersonPhone: spA.phone_number };
     const nowSec = Math.floor(Date.now() / 1000);
     await MessageHandler.processBackgroundHistorySync(repCtx, {
@@ -506,6 +513,7 @@ async function runPhase2Tests() {
   } finally {
     WhatsAppSessionModel.upsertSession = origUpsertSession;
     SalespersonModel.update = origSpUpdate;
+    await releaseFixtureLeases();
     for (const id of createdIds) {
       await db.query('DELETE FROM messages WHERE salesperson_id = $1;', [id]).catch(() => {});
       await db.query('DELETE FROM customers WHERE salesperson_id = $1;', [id]).catch(() => {});

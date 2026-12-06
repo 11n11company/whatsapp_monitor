@@ -14,6 +14,9 @@ const db = require('../src/config/db');
 const config = require('../src/config/env');
 const healthRoutes = require('../src/routes/healthRoutes');
 const whatsappRoutes = require('../src/routes/whatsappRoutes');
+// Checks 46-50 cover live priority and the 72 h cutoff for a fresh account. Disable the first-connection
+// selection gate here (covered by initialSelectionAndParticipants); with no decided selection, history is held.
+process.env.WA_INITIAL_CUSTOMER_LIMIT = '0';
 const MessageHandler = require('../src/services/whatsapp/MessageHandler');
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');

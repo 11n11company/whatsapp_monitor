@@ -34,6 +34,7 @@ function assert(name, condition, detail = '') {
   }
 }
 
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function seedRep(name, suffix = '1') {
@@ -51,6 +52,8 @@ async function seedRep(name, suffix = '1') {
     provider: 'baileys',
     isDemo: false,
   });
+  // Authorized fixture: this worker holds the account lease (normal acquisition path, released in cleanup)
+  await acquireFixtureLease(id);
   return { salespersonId: id, salespersonName: `${name}-${suffix}`, salespersonPhone: phone };
 }
 
@@ -808,6 +811,7 @@ async function runTests() {
       );
     }
   } finally {
+    await releaseFixtureLeases();
     historySyncQueue.resetForTests();
     mediaDownloadQueue.resetForTests();
   }

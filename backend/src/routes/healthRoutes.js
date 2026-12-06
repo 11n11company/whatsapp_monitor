@@ -123,13 +123,46 @@ router.get('/health/ready', async (_req, res) => {
  * GET /api/health
  * Railway-compatible comprehensive health check with bounded schema cache (avoids repeated schema scans)
  */
+// D-18: public health runs at most one DB ping per 5 s (single-flight), shared by all callers
+const PUBLIC_PING_TTL_MS = 5000;
+let publicPingCache = { at: 0, res: null, inflight: null };
+async function cachedDbPing() {
+  const now = Date.now();
+  if (publicPingCache.res && now - publicPingCache.at < PUBLIC_PING_TTL_MS) return publicPingCache.res;
+  if (!publicPingCache.inflight) {
+    publicPingCache.inflight = db.ping().then((res) => {
+      publicPingCache = { at: Date.now(), res, inflight: null };
+      healthMetrics.dbQueriesExecuted += 1;
+      return res;
+    }, (err) => {
+      publicPingCache.inflight = null;
+      throw err;
+    });
+  }
+  return publicPingCache.inflight;
+}
+
+function hasValidAdminToken(req) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return false;
+  try {
+    const decoded = require('jsonwebtoken').verify(token, require('../config/env').jwt.secret);
+    return Boolean(decoded && decoded.role === 'admin');
+  } catch {
+    return false;
+  }
+}
+
 router.get('/health', async (req, res) => {
   healthMetrics.healthRequests++;
   const reqStart = Date.now();
-  const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+  // D-18: cache bypass (fresh=1) is admin-only so anonymous callers cannot force DB pings
+  const wantsFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+  const forceFresh = wantsFresh && hasValidAdminToken(req);
 
-  const pingRes = await db.ping();
-  healthMetrics.dbQueriesExecuted += 1;
+  const pingRes = forceFresh ? await db.ping() : await cachedDbPing();
+  if (forceFresh) healthMetrics.dbQueriesExecuted += 1;
   const dbStatus = db.getStatus();
   const provider = ConnectionManager.getProvider();
 

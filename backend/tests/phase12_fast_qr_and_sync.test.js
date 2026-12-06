@@ -26,6 +26,7 @@
 const http = require('http');
 const app = require('../src/app');
 const db = require('../src/config/db');
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
 // Unique synthetic phone per run (phone_number is unique in salespersons).
 function synthPhone() { return '+1555' + String(Math.floor(1000000 + Math.random() * 8999999)); }
@@ -73,6 +74,8 @@ async function runPhase12Tests() {
        ON CONFLICT (id) DO UPDATE SET is_active = true, connection_status = 'Connected';`,
       [salespersonId, 'Test Salesperson', synthPhone()]
     );
+    // Authorized fixture: this worker holds the account lease (normal acquisition path, released in cleanup)
+    await acquireFixtureLease(salespersonId);
 
     // 2. Clean previous test messages and customers for clean test run
     await db.query(`DELETE FROM messages WHERE salesperson_id = $1;`, [salespersonId]);
@@ -318,6 +321,7 @@ async function runPhase12Tests() {
     assert('Message count remains 35 after duplicate insert attempt', countAfterDup === 35);
 
     // Clean up test data
+    await releaseFixtureLeases();
     await db.query(`DELETE FROM messages WHERE salesperson_id = $1;`, [salespersonId]);
     await db.query(`DELETE FROM customers WHERE salesperson_id = $1;`, [salespersonId]);
     await db.query(`DELETE FROM salespersons WHERE id = $1;`, [salespersonId]);

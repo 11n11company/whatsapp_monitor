@@ -19,7 +19,14 @@ const router = express.Router();
 
 // Track active SSE client connections for memory management and leak prevention
 const activeSSEClients = new Set();
-const MAX_CONCURRENT_SSE_CLIENTS = 15;
+// D-12: configurable global and per-user stream limits (defaults preserve the previous global cap of 15)
+function clampInt(raw, fallback, min, max) {
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+}
+const MAX_CONCURRENT_SSE_CLIENTS = clampInt(process.env.WA_SSE_MAX_STREAMS, 15, 1, 500);
+const MAX_SSE_STREAMS_PER_USER = clampInt(process.env.WA_SSE_MAX_STREAMS_PER_USER, 6, 1, 100);
+const sseStreamsByUser = new Map();
 const HISTORY_BATCH_WINDOW_MS = 40;
 const HISTORY_BATCH_MAX_ITEMS = 50;
 const MAX_SLOW_CLIENT_DROPS = 200;
@@ -33,7 +40,34 @@ const sseMetrics = {
   historicalEventsCoalesced: 0,
   slowClientDrops: 0,
   backpressureReconciliations: 0,
+  replayedEvents: 0,
+  replayReconciliations: 0,
 };
+
+// Stable, bounded replay for reconnecting streams. Each live event is recorded once at process level, so it is
+// retained even when no stream is open. Historical batches are not recorded: a client that missed history
+// receives reconcile_required instead.
+const { SSEReplayBuffer } = require('../utils/sseReplayBuffer');
+const sseReplay = new SSEReplayBuffer();
+const sseEventSalesperson = (p) => p?.salespersonId || p?.message?.salesperson_id || p?.payload?.salespersonId || null;
+const toWirePayload = {
+  'message:persisted': (d) => (d.type ? d : { type: 'new_message', payload: d }),
+  'media:updated': (d) => d,
+  'customer:updated': (d) => d,
+  'connection:status': (d) => d,
+  'sync:progress': (d) => d,
+};
+const recordLiveEvent = (eventName, original) => {
+  if (!original || typeof original !== 'object') return null;
+  if (eventName === 'message:persisted' && original.isHistorical) return null;
+  return sseReplay.record(original, sseEventSalesperson(original), (id) => ({
+    ...toWirePayload[eventName](original),
+    eventId: id,
+  }));
+};
+for (const eventName of Object.keys(toWirePayload)) {
+  MessageHandler.getEventBus().on(eventName, (original) => recordLiveEvent(eventName, original));
+}
 
 /**
  * POST /api/whatsapp/live-stream/ticket
@@ -54,7 +88,7 @@ router.post('/live-stream/ticket', authenticateToken, (req, res) => {
  * slow-client backpressure protection, heartbeat lag telemetry & clean listener teardown.
  */
 router.get('/live-stream', verifyStreamTicket, (req, res) => {
-  // Prevent unbounded connection hoarding
+  // Prevent unbounded connection hoarding (global cap, then a per-user cap so one user cannot take every slot)
   if (activeSSEClients.size >= MAX_CONCURRENT_SSE_CLIENTS) {
     return res.status(429).json({
       success: false,
@@ -62,6 +96,25 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
       message: 'Too many concurrent live-stream connections. Please close unused tabs.',
     });
   }
+  const streamUserKey = String(req.user?.id || 'anonymous');
+  if ((sseStreamsByUser.get(streamUserKey) || 0) >= MAX_SSE_STREAMS_PER_USER) {
+    return res.status(429).json({
+      success: false,
+      code: 'TOO_MANY_USER_STREAMS',
+      message: 'Too many live-stream connections for this account. Please close unused tabs.',
+    });
+  }
+
+  // Optional server-side salesperson scope (admin only, already enforced above). Without it, behavior is unchanged.
+  const rawScope = req.query?.salespersonId;
+  const scopeSalespersonId = typeof rawScope === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawScope)
+    ? rawScope.toLowerCase()
+    : null;
+  if (rawScope !== undefined && !scopeSalespersonId) {
+    return res.status(400).json({ success: false, code: 'INVALID_SALESPERSON_FILTER', message: 'salespersonId must be a UUID.' });
+  }
+  const eventSalesperson = (p) => p?.salespersonId || p?.message?.salesperson_id || p?.payload?.salespersonId || null;
+  const inScope = (p) => !scopeSalespersonId || eventSalesperson(p) === scopeSalespersonId;
 
   // Set SSE response headers
   res.setHeader('Content-Type', 'text/event-stream');
@@ -69,11 +122,13 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
 
-  // Inform EventSource client to auto-reconnect after 3000ms upon network drop
-  res.write('retry: 3000\n\n');
+  // Inform EventSource client how long to wait before auto-reconnecting after a network drop
+  // Jittered reconnect hint (3-8 s) so clients dropped together (e.g. deploy restart) do not reconnect in lockstep
+  res.write(`retry: ${3000 + Math.floor(Math.random() * 5000)}\n\n`);
 
   const clientId = `sse_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
   activeSSEClients.add(clientId);
+  sseStreamsByUser.set(streamUserKey, (sseStreamsByUser.get(streamUserKey) || 0) + 1);
   sseMetrics.connectionsOpened++;
 
   let eventSeq = 0;
@@ -88,7 +143,7 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
 
   const MAX_BUFFERED_HIST_ON_DRAIN = 1000;
 
-  const safeWriteEvent = (payload, { isHistorical = false } = {}) => {
+  const safeWriteEvent = (payload, { isHistorical = false, streamId = null } = {}) => {
     if (cleanedUp || res.writableEnded || res.destroyed) return false;
 
     const severelyBackedUp = typeof res.writableLength === 'number' && res.writableLength > 512 * 1024;
@@ -109,7 +164,9 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
     try {
       const seqId = `${clientId}_${++eventSeq}`;
       const enriched = payload.eventId ? payload : { ...payload, eventId: seqId };
-      const ok = res.write(`data: ${JSON.stringify(enriched)}\n\n`);
+      // A recorded live event carries its stable ID in the SSE `id:` field, so EventSource sends Last-Event-ID.
+      const idLine = streamId ? `id: ${streamId}\n` : '';
+      const ok = res.write(`${idLine}data: ${JSON.stringify(enriched)}\n\n`);
       sseMetrics.eventsSent++;
       if (!isHistorical) {
         sseMetrics.liveEventsSent++;
@@ -126,6 +183,22 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
 
   // Initial connected handshake event
   safeWriteEvent({ type: 'connected', timestamp: new Date().toISOString() });
+  // Replay what a reconnecting client missed. Runs synchronously with listener registration below, so no event
+  // can fall between the replay snapshot and live delivery.
+  {
+    const rawLastEventId = req.get('last-event-id') || (typeof req.query?.lastEventId === 'string' ? req.query.lastEventId : null);
+    const replay = sseReplay.replayFor(rawLastEventId, (rec) => !scopeSalespersonId || rec.salespersonId === scopeSalespersonId);
+    if (replay.status === 'replay') {
+      for (const rec of replay.events) {
+        safeWriteEvent(rec.wire, { isHistorical: false, streamId: rec.id });
+      }
+      sseMetrics.replayedEvents += replay.events.length;
+    } else if (replay.status !== 'none') {
+      // server_restarted, window_exceeded or invalid: the client cannot prove continuity, so it must reconcile.
+      sseMetrics.replayReconciliations++;
+      safeWriteEvent({ type: 'reconcile_required', reason: replay.status, timestamp: new Date().toISOString() });
+    }
+  }
 
   const flushHistoricalBuffer = () => {
     if (historicalFlushTimer) {
@@ -187,7 +260,14 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
   };
   res.on('drain', onDrain);
 
+  // Live events are written with their stable record ID (id: line and eventId), shared by every stream.
+  const writeLive = (eventName, original) => {
+    const rec = recordLiveEvent(eventName, original);
+    if (!rec) return false;
+    return safeWriteEvent(rec.wire, { isHistorical: false, streamId: rec.id });
+  };
   const onMessagePersisted = (persistedData) => {
+    if (!inScope(persistedData)) return;
     const payload = persistedData.type ? persistedData : { type: 'new_message', payload: persistedData };
     if (persistedData?.isHistorical) {
       if (cleanedUp) return;
@@ -207,29 +287,33 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
 
     // Immediate zero-delay delivery for live incoming/outgoing messages
     console.log(`[SSE Broadcast][${clientId}] Pushing new_message event for rep ${persistedData.salespersonId || persistedData.message?.salesperson_id}`);
-    safeWriteEvent(payload, { isHistorical: false });
+    writeLive('message:persisted', persistedData);
   };
 
   const onMediaUpdated = (mediaData) => {
-    safeWriteEvent(mediaData);
+    if (!inScope(mediaData)) return;
+    writeLive('media:updated', mediaData);
   };
 
   const onCustomerUpdated = (customerData) => {
+    if (!inScope(customerData)) return;
     console.log(`[SSE Broadcast][${clientId}] Pushing customer_updated event for rep ${customerData.salespersonId}`);
-    safeWriteEvent(customerData);
+    writeLive('customer:updated', customerData);
   };
 
   const onConnectionStatus = (statusData) => {
+    if (!inScope(statusData)) return;
     console.log(`[SSE Broadcast][${clientId}] Pushing connection_status event for rep ${statusData.salespersonId}: ${statusData.status}`);
-    safeWriteEvent(statusData);
+    writeLive('connection:status', statusData);
   };
 
   const onSyncProgress = (progressData) => {
+    if (!inScope(progressData)) return;
     if (progressData?.historySyncCompleted) {
       flushHistoricalBuffer();
     }
     console.log(`[SSE Broadcast][${clientId}] Pushing sync_progress event for rep ${progressData.salespersonId}: ${progressData.status}`);
-    safeWriteEvent(progressData);
+    writeLive('sync:progress', progressData);
   };
 
   eventBus.on('message:persisted', onMessagePersisted);
@@ -267,6 +351,9 @@ router.get('/live-stream', verifyStreamTicket, (req, res) => {
     }
     historicalBuffer = [];
     activeSSEClients.delete(clientId);
+    const userStreams = (sseStreamsByUser.get(streamUserKey) || 1) - 1;
+    if (userStreams > 0) sseStreamsByUser.set(streamUserKey, userStreams);
+    else sseStreamsByUser.delete(streamUserKey);
     sseMetrics.connectionsClosed++;
     res.removeListener('drain', onDrain);
     eventBus.removeListener('message:persisted', onMessagePersisted);

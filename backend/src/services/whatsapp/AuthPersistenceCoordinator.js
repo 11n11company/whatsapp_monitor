@@ -105,6 +105,10 @@ class AuthPersistenceCoordinator {
       credsUpdatesReceived: 0,
       keyGetCalls: 0,
       keySetCalls: 0,
+      keySetMutations: 0,
+      keySetTotalMs: 0,
+      keySetDbMs: 0,
+      keySetDiskMs: 0,
       dbReads: 0,
       dbWrites: 0,
       diskReads: 0,
@@ -613,17 +617,23 @@ class AuthPersistenceCoordinator {
     const settings = this.getSettings();
     const myEpoch = this.accountEpoch;
     const myRev = ++this.revision;
+    const tStart = Date.now();
 
     return this.enqueueSerialized(
       async () => {
-        const result = await this._executeWithRetry(
-          () => persistBatchFn(mutations, myRev, reqEpoch, { accountEpoch: myEpoch, writerId: this.writerId }),
-          settings,
-          reqEpoch,
-          reqGen,
-          reqPairedJid
-        );
-        return result;
+        try {
+          const result = await this._executeWithRetry(
+            () => persistBatchFn(mutations, myRev, reqEpoch, { accountEpoch: myEpoch, writerId: this.writerId }),
+            settings,
+            reqEpoch,
+            reqGen,
+            reqPairedJid
+          );
+          return result;
+        } finally {
+          // Includes queue wait and retries: the latency the Baileys decrypt path actually observes
+          this.metrics.keySetTotalMs += Date.now() - tStart;
+        }
       },
       { epoch: reqEpoch, socketGeneration: reqGen, pairedJid: reqPairedJid }
     );

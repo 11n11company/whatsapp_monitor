@@ -94,18 +94,9 @@ class ConnectionManager {
   async getStatus(salespersonId) {
     const liveStatus = await this.provider.getConnectionStatus(salespersonId);
 
-    // Update database status if changed and provider isn't currently flushing a newer state transition
+    // Status polling is read-only. State transitions are persisted by the provider itself, through its
+    // ordered write queue and ownership fence. A GET must never write the session or salesperson rows.
     const dbSession = await WhatsAppSessionModel.findBySalespersonId(salespersonId);
-    const pendingSync = typeof this.provider.isDbSyncPending === 'function' && this.provider.isDbSyncPending(salespersonId);
-    // Derived/transient statuses (Recovering, or Connected-without-socket) are never persisted: a stored
-    // 'Connected' row is what keeps the account eligible for automatic recovery.
-    const transient = liveStatus.derived === true || liveStatus.status === 'Recovering';
-    if (!pendingSync && !transient && dbSession && dbSession.status !== liveStatus.status) {
-      await WhatsAppSessionModel.updateStatus(salespersonId, liveStatus.status);
-      await SalespersonModel.update(salespersonId, {
-        connection_status: liveStatus.status,
-      });
-    }
 
     const effectiveSyncStatus = (dbSession?.sync_status === 'Waiting for device pairing' && liveStatus.status === 'Connected')
       ? (liveStatus.syncStatus || 'Waiting for history')

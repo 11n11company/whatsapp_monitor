@@ -3,6 +3,7 @@ const path = require('path');
 const baileys = require('@whiskeysockets/baileys');
 const config = require('../../config/env');
 const db = require('../../config/db');
+const { opaqueId } = require('../../utils/privacy');
 const CustomerModel = require('../../models/customerModel');
 const ConversationModel = require('../../models/conversationModel');
 const MessageModel = require('../../models/messageModel');
@@ -11,6 +12,8 @@ const MediaDownloadJobModel = require('../../models/mediaDownloadJobModel');
 const HistorySyncJobModel = require('../../models/historySyncJobModel');
 const MediaService = require('../media/mediaService');
 const WhatsAppSessionModel = require('../../models/whatsappSessionModel');
+const { INSTANCE_ID: WRITER_INSTANCE_ID } = require('./instanceIdentity');
+const { evaluateMessageWriter, fenceError, isPermanentFenceCode } = require('./messageWriterFence');
 const perfLogger = require('../../utils/perfLogger');
 const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
 const liveDiag = require('../../utils/liveDiagnostics');
@@ -300,6 +303,12 @@ function getSessionState(salespersonId) {
   return state;
 }
 
+// Rejected history chunks are retried in-process with bounded exponential backoff.
+// A process restart loses the in-memory chunk, so the gap stays recorded as partial coverage.
+const GAP_RETRY_MAX_ATTEMPTS = 5;
+const GAP_RETRY_BASE_MS = Number(process.env.WA_HISTORY_GAP_RETRY_BASE_MS) > 0 ? Number(process.env.WA_HISTORY_GAP_RETRY_BASE_MS) : 2000;
+const GAP_RETRY_MAX_PENDING = 8;
+
 function createEmptyCumulativeStats() {
   return {
     messagesReceived: 0,
@@ -313,6 +322,11 @@ function createEmptyCumulativeStats() {
     messagesProcessed: 0,
     failedRows: 0,
     rejectedUnstagedMessages: 0,
+    // Explicit history gap record: one entry per rejected chunk, cleared only when that chunk is staged.
+    historyGapChunks: 0,
+    recoveredGapChunks: 0,
+    historyGapReason: null,
+    historyGapAt: null,
     recoveredJobs: 0,
     customersDiscovered: 0,
     mediaOperationsAvoided: 0,
@@ -618,7 +632,7 @@ class MessageHandler {
     const endLivePriority = historySyncQueue.liveCoordinator.beginLiveOperation();
 
     console.log(
-      `[WhatsApp Event][${salespersonName}] Processing messages.upsert: ${upsertPayload.messages.length} messages (type: ${upsertPayload.type || 'append'}, isLive: ${isLive})`
+      `[WhatsApp Event][${opaqueId(salespersonId)}] Processing messages.upsert: ${upsertPayload.messages.length} messages (type: ${upsertPayload.type || 'append'}, isLive: ${isLive})`
     );
 
     try {
@@ -672,7 +686,7 @@ class MessageHandler {
           }
 
           console.log(
-            `[Message Pipeline][${normalized.messageId}] Direction: ${normalized.direction.toUpperCase()} | Rep: ${salespersonName} | Chat: ${normalized.remoteJid} | isGroup: ${normalized.isGroup} | Type: ${normalized.messageType}`
+            `[Message Pipeline][${opaqueId(normalized.messageId)}] Direction: ${normalized.direction.toUpperCase()} | Rep: ${opaqueId(salespersonId)} | Chat: ${opaqueId(normalized.remoteJid)} | isGroup: ${normalized.isGroup} | Type: ${normalized.messageType}`
           );
 
           // Immediate event bus emission for raw message observation
@@ -681,12 +695,11 @@ class MessageHandler {
           // Persist message with retry resilience against transient database hiccups
           try {
             const msgPersistStartAt = Date.now();
-            if (isLive) {
-              const stage = this._stageLiveMessage(context, normalized, msg);
-              stagedId = stage.id;
-              stageReason = stage.reason;
-              liveDiag.diag('spool_staged', { cid, sp: salespersonId, ok: Boolean(stagedId), reason: stageReason || undefined });
-            }
+            // Live AND append (offline catch-up) messages are staged durably before the DB write (D-06).
+            const stage = await this._stageLiveMessage(context, normalized, msg, isLive);
+            stagedId = stage.id;
+            stageReason = stage.reason;
+            if (isLive) liveDiag.diag('spool_staged', { cid, sp: salespersonId, ok: Boolean(stagedId), reason: stageReason || undefined });
             const persisted = await this.persistMessageWithRetry(context, normalized, msg, 3, { isLive });
             if (isLive) {
               liveDiag.diag('db_persisted', { cid, sp: salespersonId, ok: Boolean(persisted), durMs: Date.now() - msgPersistStartAt });
@@ -765,16 +778,21 @@ class MessageHandler {
             console.error(`[MessageHandler] Database error persisting msg ${normalized.messageId}:`, dbErr.message);
             // Not persisted: release the dedup key so durable history recovery can still import it,
             // and keep retrying live messages with bounded backoff instead of dropping them.
-            if (isLive && !stagedId) {
-              // Not durably staged and the DB write failed: report now, retries continue in memory
-              this._reportLiveIncomplete(salespersonId, stageReason || 'database_unavailable');
-            }
-            if (stagedId) {
+            if (isPermanentFenceCode(dbErr?.code)) {
+              // Superseded or revoked for this account: in-memory retry cannot succeed and must not persist the message.
+              // Report the gap explicitly and release the dedup key so the current owner's history recovery can import it.
+              // A staged copy stays on disk; replay quarantines it (never deleted).
+              recentlyProcessedKeys.delete(dedupKey);
+              this._reportLiveIncomplete(salespersonId, 'writer_fenced');
+              if (stagedId) this._kickLiveSpoolReplay();
+            } else if (stagedId) {
               // Staged on disk: keep the dedup key (history must not re-import it) and let replay persist it.
               this._kickLiveSpoolReplay();
             } else {
+              // Not durably staged and the DB write failed: report explicitly, then retry in memory (bounded)
+              this._reportLiveIncomplete(salespersonId, stageReason || 'database_unavailable');
               recentlyProcessedKeys.delete(dedupKey);
-              if (isLive) this._scheduleLiveRetry(context, normalized, msg, 1);
+              this._scheduleLiveRetry(context, normalized, msg, 1, isLive);
             }
           }
         }
@@ -915,13 +933,15 @@ class MessageHandler {
    * @returns {Promise<Object|null>}
    */
   /** Durable staging of a live message BEFORE the DB write. Returns the record id, or null if not staged. */
-  static _stageLiveMessage(context, normalized, rawMsg) {
+  static async _stageLiveMessage(context, normalized, rawMsg, isLive = true) {
     try {
-      const id = getLiveSpool().stage({
+      const id = await getLiveSpool().stageAsync({
         salespersonId: context.salespersonId,
         accountEpoch: Number(context.accountEpoch || 1),
         pairedJid: context.pairedJid || (typeof context.getPairedJid === 'function' ? context.getPairedJid() : null) || null,
         rawMsg,
+        // Records without this flag (written before it existed) replay as live
+        isLive: Boolean(isLive),
       });
       return { id, reason: null };
     } catch (err) {
@@ -1048,10 +1068,33 @@ class MessageHandler {
       return false;
     }
 
+    // Staged append (offline catch-up) records carry isLive false; older records replay as live
+    const replayIsLive = rec.isLive !== false;
     let persisted = null;
     try {
-      persisted = await this.persistMessage(context, normalized, rec.rawMsg, { isLive: true });
-    } catch {
+      persisted = await this.persistMessage(context, normalized, rec.rawMsg, { isLive: replayIsLive });
+    } catch (err) {
+      if (err?.fenceReason === 'lease_held_elsewhere') {
+        // Foreign owner or explicit revocation: this worker is not the owner, so it must not write. The record is
+        // NOT quarantined: the message is still valid and stays for replay by the legitimate owner (same account,
+        // same epoch and pairing). Replay here stops until this worker holds the lease again.
+        spool.markAttempt(rec);
+        this._reportLiveIncomplete(salespersonId, 'staged message awaiting owner');
+        return false;
+      }
+      if (isPermanentFenceCode(err?.code)) {
+        // Stale account epoch or paired-JID mismatch: the record belongs to a superseded account state. Preserve it
+        // in quarantine for inspection (never deleted) and report the gap. It is never written.
+        spool.quarantine(salespersonId, rec._file, `writer_fenced_${err.fenceReason || 'unknown'}`, 'rejected');
+        this._reportLiveIncomplete(salespersonId, 'staged message fenced');
+        return false;
+      }
+      // Ownership uncertain (retryable): back off without counting toward exhaustion, so a lapsed lease
+      // cannot push a valid record into quarantine. Replay resumes after renewal.
+      if (err?.code === 'MESSAGE_OWNERSHIP_UNVERIFIED') {
+        spool.markAttempt(rec);
+        return false;
+      }
       persisted = null;
     }
     if (!persisted) {
@@ -1087,7 +1130,7 @@ class MessageHandler {
       if (persisted.pendingMediaDownload && context.socket) {
         this._ensureQueuesConfigured();
         mediaDownloadQueue.enqueue({
-          priority: 'live',
+          priority: replayIsLive ? 'live' : 'history',
           salespersonId,
           conversationId: persisted.conversation?.id,
           messageId: persisted.message.id,
@@ -1109,7 +1152,7 @@ class MessageHandler {
    * Bounded background retry for a live message whose DB write failed (temporary DB outage).
    * Exhaustion is surfaced as an incomplete capture; it is never reported as synchronized.
    */
-  static _scheduleLiveRetry(context, normalized, rawMsg, attempt = 1) {
+  static _scheduleLiveRetry(context, normalized, rawMsg, attempt = 1, isLive = true) {
     const maxAttempts = 6;
     const { salespersonId } = context;
     if (attempt > maxAttempts) {
@@ -1123,7 +1166,7 @@ class MessageHandler {
     const baseMs = this.liveRetryBaseMs || 2000;
     const timer = setTimeout(async () => {
       try {
-        const persisted = await this.persistMessage(context, normalized, rawMsg, { isLive: true });
+        const persisted = await this.persistMessage(context, normalized, rawMsg, { isLive });
         if (persisted?.message) {
           // Re-record dedup so later history recovery cannot persist this message a second time
           trackProcessedKey(`${salespersonId}:${normalized.messageId}`);
@@ -1165,7 +1208,7 @@ class MessageHandler {
           }
         }
       } catch {
-        this._scheduleLiveRetry(context, normalized, rawMsg, attempt + 1);
+        this._scheduleLiveRetry(context, normalized, rawMsg, attempt + 1, isLive);
       }
     }, baseMs * Math.pow(2, attempt - 1));
     if (typeof timer.unref === 'function') timer.unref();
@@ -1178,6 +1221,8 @@ class MessageHandler {
         return await this.persistMessage(context, normalized, rawMsg, options);
       } catch (err) {
         attempt++;
+        // Permanent writer fence: retrying cannot succeed, so fail immediately (the record is quarantined or kept by the caller)
+        if (isPermanentFenceCode(err?.code)) throw err;
         if (attempt >= maxRetries) {
           throw err;
         }
@@ -1195,6 +1240,72 @@ class MessageHandler {
    * @param {Object} [rawMsg]
    * @returns {Promise<Object|null>}
    */
+  /**
+   * Phase 14 (C): direct text persistence in ONE database round trip (migration 011). The function decides
+   * whether the identity is unambiguous. Returns {status: 'ok'|'duplicate'|'fallback'|'stale', outcome?}.
+   * 'fallback' writes nothing; the caller runs the existing transactional path.
+   */
+  static async _persistDirectFast(p) {
+    const name = CustomerModel.directNameInput(p.displayName, p.displayNameSource, p.phone, p.remoteJid);
+    let result;
+    try {
+      result = await MessageModel.persistDirectViaFunction({
+        salespersonId: p.salespersonId,
+        remoteJid: p.remoteJid,
+        lidJid: p.lidJid,
+        phone: p.phone,
+        displayName: name.name,
+        displayNameSource: name.source,
+        lockKeys: identityLockKeys([p.remoteJid], new Map()),
+        accountEpoch: Number(p.accountEpoch || 1),
+        messageId: p.messageId,
+        direction: p.direction,
+        messageType: p.messageType,
+        messageText: p.text,
+        participantJid: p.participantJid,
+        participantName: p.participantName,
+        messageTimestamp: p.timestamp,
+        preview: p.preview,
+        ownerInstanceId: WRITER_INSTANCE_ID,
+        pairedJid: p.pairedJid || null,
+      });
+    } catch (err) {
+      // Function not installed yet (migration 011 not applied): use the existing path for this process
+      if (err.code === '42883') {
+        MessageHandler._directFunctionAvailable = false;
+        return { status: 'fallback' };
+      }
+      throw err;
+    }
+    if (result.status === 'ok' || result.status === 'duplicate') {
+      return {
+        status: result.status,
+        outcome: {
+          customer: result.customer,
+          media: { mediaId: null, pendingMediaDownload: null },
+          stored: { conversation: result.conversation, message: result.message },
+        },
+      };
+    }
+    // 'stale' (permanent) and 'uncertain' (retryable) are fences: nothing was written
+    return { status: result.status, reason: result.reason || null };
+  }
+
+  /**
+   * Legacy-path writer fence (Phase 14, checkpoint 2). Runs inside the caller's transaction and locks the session
+   * row FOR SHARE, the same lock the one-round-trip function takes. Throws STALE_MESSAGE_WRITE (permanent) or
+   * MESSAGE_OWNERSHIP_UNVERIFIED (retryable) before any identity or message write.
+   */
+  static async _assertLegacyWriterFence(client, salespersonId, context) {
+    const row = await MessageModel.lockWriterSession(client, salespersonId);
+    const decision = evaluateMessageWriter(row, {
+      accountEpoch: Number(context.accountEpoch || 1),
+      pairedJid: context.pairedJid || (typeof context.getPairedJid === 'function' ? context.getPairedJid() : null) || null,
+      ownerInstanceId: WRITER_INSTANCE_ID,
+    });
+    if (decision) throw fenceError(decision);
+  }
+
   static async persistMessage(context, normalized, rawMsg = null, { isLive = true } = {}) {
     const { salespersonId, socket } = context;
     const {
@@ -1268,79 +1379,20 @@ class MessageHandler {
       displayNameSource = savedName ? 'contact' : 'profile';
     }
 
-    // 1. Identify or create customer record. Direct chats: lock the canonical identity, re-check identity
-    // inside the transaction, then create or link the customer and its conversation atomically.
-    let customer = null;
-    let conversation = null;
-    if (!isGroup) {
-      context._dbOpCounter?.inc();
-      const linked = await db.withTransaction(async (client) => {
-        let phone = resolvedPhone;
-        if (!phone && isLid) {
-          phone = extractCleanPhone(await CustomerModel.findPhoneJidByLid(salespersonId, remoteJid, client));
-        }
-        const phoneByJid = new Map(phone && isLid ? [[remoteJid, phone]] : []);
-        await CustomerModel.acquireIdentityLocks(client, salespersonId, identityLockKeys([remoteJid], phoneByJid));
-        let row = await resolveDirectCustomerForMessage(salespersonId, { remoteJid, lidJid, cleanPhone: phone }, client);
-        if (row) {
-          row = (await CustomerModel.applyDisplayName(salespersonId, row.id, displayName, displayNameSource, phone, client)) || row;
-        } else {
-          row = await CustomerModel.upsert({
-            salespersonId,
-            whatsappId: remoteJid,
-            phoneNumber: phone,
-            displayName,
-            displayNameSource,
-            contactType,
-            groupSubject,
-            lidJid,
-          }, client);
-        }
-        if (!row) return null;
-        const conv = await ConversationModel.findOrCreate(salespersonId, row.id, client);
-        return { customer: row, conversation: conv };
-      });
-      if (linked.result) {
-        customer = linked.result.customer;
-        conversation = linked.result.conversation;
-      }
-    } else {
-      context._dbOpCounter?.inc();
-      customer = await CustomerModel.upsert({
-        salespersonId,
-        whatsappId: remoteJid,
-        phoneNumber: resolvedPhone,
-        displayName,
-        contactType,
-        groupSubject,
-        lidJid,
-      });
-    }
+    // 1. Identity, customer, media metadata, conversation and message. Direct chats run in ONE transaction:
+    // identity lock, customer resolve/create, then one atomic statement for conversation + preview + message.
+    // Groups use the same atomic statement without a transaction (single autocommit statement).
+    const direction = isFromMe ? 'outgoing' : 'incoming';
+    const preview = text && text.trim() ? text.trim().substring(0, 150) : `[${messageType}]`;
+    const databaseOnline = db.getStatus().connected;
 
-    if (!customer) {
-      console.error(`[MessageHandler] Failed to resolve customer record for ${remoteJid}`);
-      return null;
-    }
-
-    // 2. Find or create conversation for (salesperson, customer); direct chats already linked in the identity transaction
-    if (!conversation) {
-      context._dbOpCounter?.inc();
-      conversation = await ConversationModel.findOrCreate(salespersonId, customer.id);
-    }
-    if (!conversation) {
-      console.error(`[MessageHandler] Failed to find or create conversation for customer ${customer.id}`);
-      return null;
-    }
-
-    // 3. Process media attachment metadata if present (never inline download on critical live path)
-    let mediaId = null;
-    let pendingMediaDownload = null;
-    const messageContent = rawMsg?.message;
-    if (messageContent) {
+    // Media metadata: placeholder row only. Real download is scheduled after commit, never on this path.
+    const registerMediaMetadata = async (client) => {
+      const messageContent = rawMsg?.message;
+      if (!messageContent) return { mediaId: null, pendingMediaDownload: null };
       let mediaPayload = null;
       let ext = '';
       let defaultName = '';
-
       if (messageContent.imageMessage) {
         mediaPayload = messageContent.imageMessage;
         ext = '.jpg';
@@ -1358,79 +1410,174 @@ class MessageHandler {
         ext = '.mp4';
         defaultName = `video_${messageId}.mp4`;
       }
-
-      if (mediaPayload) {
-        try {
-          const mimeType = mediaPayload.mimetype || 'application/octet-stream';
-          const fileSizeBytes = Number(mediaPayload.fileLength || 0);
-          const fileName = mediaPayload.fileName || defaultName;
-          const canDownloadRealMedia = Boolean(
-            socket &&
-            mediaPayload.mediaKey &&
-            (mediaPayload.url || mediaPayload.directPath)
-          );
-
-          context._dbOpCounter?.inc();
-          const mediaRecord = await MediaModel.create({
-            fileName,
-            filePath: `pending_${messageId}${ext}`,
-            mimeType,
-            fileSizeBytes,
-          });
-
-          if (mediaRecord) {
-            mediaId = mediaRecord.id;
-            if (canDownloadRealMedia && mediaRecord.id) {
-              pendingMediaDownload = {
-                mediaId: mediaRecord.id,
-                rawMsg,
-                fileName,
-                mimeType,
-                isLive: Boolean(isLive),
-              };
-            }
-          }
-        } catch (mediaErr) {
-          console.warn('[MessageHandler] Media metadata registration notice:', mediaErr.message);
+      if (!mediaPayload) return { mediaId: null, pendingMediaDownload: null };
+      try {
+        const mimeType = mediaPayload.mimetype || 'application/octet-stream';
+        const fileSizeBytes = Number(mediaPayload.fileLength || 0);
+        const fileName = mediaPayload.fileName || defaultName;
+        const canDownloadRealMedia = Boolean(socket && mediaPayload.mediaKey && (mediaPayload.url || mediaPayload.directPath));
+        context._dbOpCounter?.inc();
+        const mediaRecord = await MediaModel.create({
+          fileName,
+          filePath: `pending_${messageId}${ext}`,
+          mimeType,
+          fileSizeBytes,
+        }, client);
+        if (mediaRecord) {
+          return {
+            mediaId: mediaRecord.id,
+            pendingMediaDownload: canDownloadRealMedia && mediaRecord.id
+              ? { mediaId: mediaRecord.id, rawMsg, fileName, mimeType, isLive: Boolean(isLive) }
+              : null,
+          };
         }
+      } catch (mediaErr) {
+        console.warn('[MessageHandler] Media metadata registration notice:', mediaErr.message);
       }
+      return { mediaId: null, pendingMediaDownload: null };
+    };
+
+    const persistCore = async (client) => {
+      let customer = null;
+      let pendingNameUpdate = null;
+      // Writer fence first: nothing below (identity locks, customer, conversation, message) runs for a fenced writer
+      if (client && databaseOnline) {
+        await this._assertLegacyWriterFence(client, salespersonId, context);
+      }
+      if (!isGroup) {
+        let phone = resolvedPhone;
+        if (!phone && isLid) {
+          phone = extractCleanPhone(await CustomerModel.findPhoneJidByLid(salespersonId, remoteJid, client));
+        }
+        const phoneByJid = new Map(phone && isLid ? [[remoteJid, phone]] : []);
+        await CustomerModel.acquireIdentityLocks(client, salespersonId, identityLockKeys([remoteJid], phoneByJid));
+        let row = await resolveDirectCustomerForMessage(salespersonId, { remoteJid, lidJid, cleanPhone: phone }, client);
+        if (row) {
+          if (databaseOnline) {
+            // Folded into the message statement below: one round trip, same guard, same result
+            pendingNameUpdate = CustomerModel.prepareDisplayNameUpdate(displayName, displayNameSource, phone);
+          } else {
+            row = (await CustomerModel.applyDisplayName(salespersonId, row.id, displayName, displayNameSource, phone, client)) || row;
+          }
+        } else {
+          context._dbOpCounter?.inc();
+          row = await CustomerModel.upsert({
+            salespersonId,
+            whatsappId: remoteJid,
+            phoneNumber: phone,
+            displayName,
+            displayNameSource,
+            contactType,
+            groupSubject,
+            lidJid,
+          }, client);
+        }
+        customer = row;
+      } else {
+        context._dbOpCounter?.inc();
+        customer = await CustomerModel.upsert({
+          salespersonId,
+          whatsappId: remoteJid,
+          phoneNumber: resolvedPhone,
+          displayName,
+          contactType,
+          groupSubject,
+          lidJid,
+        });
+      }
+      if (!customer) return null;
+
+      const media = await registerMediaMetadata(client);
+      const messagePayload = {
+        salespersonId,
+        customerId: customer.id,
+        whatsappMessageId: messageId,
+        direction,
+        messageType,
+        messageText: text,
+        mediaId: media.mediaId,
+        participantJid,
+        // Group sender without pushName: fall back to a verified contact name (never a JID/phone)
+        participantName: participantName || (isGroup ? knownParticipantName(participantJid, { hint: cachedSession.contactsByJid.get(participantJid) }) : null),
+        messageTimestamp: timestamp,
+        preview,
+        nameUpdate: pendingNameUpdate,
+      };
+      let stored;
+      if (databaseOnline) {
+        context._dbOpCounter?.inc();
+        stored = await MessageModel.insertWithConversation(client, messagePayload);
+        if (stored.customerUpdated) customer = stored.customerUpdated;
+      } else {
+        // Offline/mock path: the original sequential calls (no SQL statement needed in mock mode)
+        const conversation = await ConversationModel.findOrCreate(salespersonId, customer.id, client);
+        const message = await MessageModel.create({
+          conversationId: conversation.id,
+          salespersonId,
+          customerId: customer.id,
+          whatsappMessageId: messageId,
+          direction,
+          messageType,
+          messageText: text,
+          mediaId: media.mediaId,
+          participantJid,
+          participantName: messagePayload.participantName,
+          messageTimestamp: timestamp,
+        });
+        const updated = await ConversationModel.updateLastMessage(conversation.id, { lastMessageAt: timestamp, lastMessagePreview: preview });
+        stored = { conversation: updated ? { ...conversation, ...updated } : conversation, message };
+      }
+      return { customer, media, stored };
+    };
+
+    // Phase 14 (C): one-round-trip direct text path. Anything it cannot decide safely returns 'fallback' with
+    // nothing written, and the transactional path below runs unchanged.
+    let fastOutcome = null;
+    if (databaseOnline && !isGroup && !isLid && messageType === 'text' && MessageHandler._directFunctionAvailable !== false) {
+      const fast = await MessageHandler._persistDirectFast({
+        salespersonId,
+        remoteJid,
+        lidJid,
+        phone: resolvedPhone || null,
+        displayName,
+        displayNameSource,
+        messageId,
+        direction,
+        messageType,
+        text,
+        participantJid,
+        participantName,
+        timestamp,
+        preview,
+        accountEpoch: context.accountEpoch,
+        pairedJid: context.pairedJid || (typeof context.getPairedJid === 'function' ? context.getPairedJid() : null) || null,
+      });
+      if (fast.status === 'stale' || fast.status === 'uncertain') {
+        perfLogger.logPerf('wa.persist.writer_fenced', { acct: opaqueId(salespersonId), status: fast.status, reason: fast.reason || 'unknown' });
+        throw fenceError({ status: fast.status, reason: fast.reason || 'unknown' });
+      }
+      if (fast.status !== 'fallback') fastOutcome = fast.outcome;
     }
-
-    // 4. Store message (idempotent insert with ON CONFLICT DO NOTHING)
-    const direction = isFromMe ? 'outgoing' : 'incoming';
-    context._dbOpCounter?.inc();
-    const messageRecord = await MessageModel.create({
-      conversationId: conversation.id,
-      salespersonId,
-      customerId: customer.id,
-      whatsappMessageId: messageId,
-      direction,
-      messageType,
-      messageText: text,
-      mediaId,
-      participantJid,
-      // Group sender without pushName: fall back to a verified contact name (never a JID/phone)
-      participantName: participantName || (isGroup ? knownParticipantName(participantJid, { hint: cachedSession.contactsByJid.get(participantJid) }) : null),
-      messageTimestamp: timestamp,
-    });
-
-    // 5. Update conversation's latest message preview and timestamp (only if message actually inserted or preview is newer)
-    const preview = text && text.trim() ? text.trim().substring(0, 150) : `[${messageType}]`;
-    context._dbOpCounter?.inc();
-    // Use the row the UPDATE returns so live events carry the NEW timestamp/preview (not the pre-update read).
-    // Null means the stored value is already newer; the existing row stays authoritative in that case.
-    const updatedConversation = await ConversationModel.updateLastMessage(conversation.id, {
-      lastMessageAt: timestamp,
-      lastMessagePreview: preview,
-    });
-    const conversationOut = updatedConversation ? { ...conversation, ...updatedConversation } : conversation;
+    // Groups and the fallback path run inside a transaction too, so the writer fence and the writes are atomic
+    // (previously groups wrote in autocommit statements with no fence in front of them).
+    const runCore = (client) => persistCore(client);
+    const outcome = fastOutcome || (await db.withTransaction(runCore)).result;
+    if (!outcome || !outcome.customer) {
+      console.error(`[MessageHandler] Failed to resolve customer record for ${opaqueId(remoteJid)}`);
+      return null;
+    }
+    const { customer, media, stored } = outcome;
+    const conversationOut = stored.conversation;
+    const messageRecord = stored.message;
+    const { pendingMediaDownload } = media;
+    const conversationId = conversationOut.id;
 
     if (pendingMediaDownload && db.getStatus().connected) {
       await MediaDownloadJobModel.upsertJobsBatch([
         {
           mediaId: pendingMediaDownload.mediaId,
           salespersonId,
-          conversationId: conversation.id,
+          conversationId,
           messageId: messageRecord?.id || null,
           whatsappMessageId: messageId,
           accountEpoch: Number(context.accountEpoch || 1),
@@ -1446,7 +1593,7 @@ class MessageHandler {
     }
 
     console.log(
-      `[DB Persist][${messageId}] Persisted message -> Conv: ${conversation.id} | Customer: ${customer.id} | Dir: ${direction}`
+      `[DB Persist][${opaqueId(messageId)}] Persisted message -> Conv: ${conversationId} | Customer: ${customer.id} | Dir: ${direction}`
     );
 
     return { customer, conversation: conversationOut, message: messageRecord, pendingMediaDownload };
@@ -1480,7 +1627,7 @@ class MessageHandler {
       }
     } catch (err) {
       // Group metadata query might fail if rep was removed from group or throttled; log safely
-      console.warn(`[MessageHandler] Notice fetching groupMetadata for ${groupJid}:`, err.message);
+      console.warn(`[MessageHandler] Notice fetching groupMetadata for ${opaqueId(groupJid)}:`, err.message);
     }
   }
 
@@ -1895,7 +2042,7 @@ class MessageHandler {
     });
 
     console.log(
-      `[WhatsApp Event][${salespersonName}] ${enqueueOutcome.accepted ? 'Enqueued' : 'Shed (capacity)'} background history sync chunk (pendingChunks=${metrics.pendingChunks}, activeWorkers=${metrics.activeWorkers})`
+      `[WhatsApp Event][${opaqueId(salespersonId)}] ${enqueueOutcome.accepted ? 'Enqueued' : 'Shed (capacity)'} background history sync chunk (pendingChunks=${metrics.pendingChunks}, activeWorkers=${metrics.activeWorkers})`
     );
 
     return enqueueOutcome;
@@ -1906,6 +2053,93 @@ class MessageHandler {
    * Waits for durable PostgreSQL encrypted staging BEFORE acknowledging acceptance.
    * Never silently drops eligible work when DB is unavailable or staging capacity is full.
    */
+  /**
+   * Retries staging of a rejected history chunk with bounded backoff. Success clears that chunk's gap.
+   * Failure after the last attempt, a stale socket, or a full retry queue leaves the gap recorded,
+   * so completion is never reported for it.
+   */
+  /**
+   * Restores unresolved gap state after a process restart. The in-memory cumulative record is empty then, so
+   * the persisted historyGaps record (written when a chunk was rejected) is the only evidence of the gap.
+   * An unresolved gap in the DB keeps completion from being reported.
+   */
+  static async _rehydrateUnresolvedGap(salespersonId, cum) {
+    if (!salespersonId || (cum.historyGapChunks || 0) > 0 || !db.getStatus().connected) return;
+    const row = await WhatsAppSessionModel.findBySalespersonId(salespersonId).catch(() => null);
+    const persisted = row?.sync_progress?.historyGaps;
+    const unrecovered = Number(persisted?.unrecoveredChunks || 0);
+    if (unrecovered > 0) {
+      cum.historyGapChunks = unrecovered;
+      cum.rejectedUnstagedMessages = Math.max(cum.rejectedUnstagedMessages || 0, Number(persisted.unrecoveredMessages || 0));
+      cum.historyGapReason = persisted.lastReason || 'persisted_gap';
+      cum.historyGapAt = persisted.lastAt || null;
+      cum.overflowed = true;
+    }
+  }
+
+  /** Persists the gap counters in sync_progress so a restart can rehydrate them. Keeps the stored status. */
+  static async _persistGapState(salespersonId, cum) {
+    if (!salespersonId || !db.getStatus().connected) return;
+    const row = await WhatsAppSessionModel.findBySalespersonId(salespersonId).catch(() => null);
+    const progress = {
+      ...(row?.sync_progress || {}),
+      historyGaps: {
+        unrecoveredChunks: cum.historyGapChunks || 0,
+        unrecoveredMessages: cum.rejectedUnstagedMessages || 0,
+        recoveredChunks: cum.recoveredGapChunks || 0,
+        lastReason: cum.historyGapReason || null,
+        lastAt: cum.historyGapAt || null,
+        backlogVerified: null,
+      },
+    };
+    await WhatsAppSessionModel.updateSyncStatus(salespersonId, row?.sync_status || 'Synchronization partially completed', progress).catch(() => {});
+  }
+
+  static _scheduleGapChunkRetry(context, compacted, options, eligibleCount, attempt = 1) {
+    const salespersonId = context?.salespersonId;
+    if (!salespersonId) return;
+    const state = getSessionState(salespersonId);
+    if (attempt === 1) {
+      if ((state.gapRetryPending || 0) >= GAP_RETRY_MAX_PENDING) {
+        state.cumulative.historyGapReason = 'retry_queue_full';
+        return;
+      }
+      state.gapRetryPending = (state.gapRetryPending || 0) + 1;
+    }
+    const finish = () => {
+      state.gapRetryPending = Math.max(0, (state.gapRetryPending || 1) - 1);
+    };
+    const delayMs = GAP_RETRY_BASE_MS * 2 ** (attempt - 1);
+    const timer = setTimeout(async () => {
+      try {
+        if (typeof context.isSocketCurrent === 'function' && !context.isSocketCurrent()) {
+          state.cumulative.historyGapReason = 'retry_abandoned_stale_socket';
+          return finish();
+        }
+        const stageRes = await durableSyncCoordinator.stageHistoryChunk(context, compacted, options);
+        if (stageRes.accepted) {
+          const cum = state.cumulative;
+          cum.rejectedUnstagedMessages = Math.max(0, (cum.rejectedUnstagedMessages || 0) - eligibleCount);
+          cum.historyGapChunks = Math.max(0, (cum.historyGapChunks || 0) - 1);
+          cum.recoveredGapChunks = (cum.recoveredGapChunks || 0) + 1;
+          cum.durableStagedMessages = (cum.durableStagedMessages || 0) + (stageRes.duplicate ? 0 : eligibleCount);
+          await this._persistGapState(salespersonId, cum);
+          return finish();
+        }
+        if (attempt < GAP_RETRY_MAX_ATTEMPTS) {
+          state.cumulative.historyGapReason = stageRes.reason || 'unknown';
+          return this._scheduleGapChunkRetry(context, compacted, options, eligibleCount, attempt + 1);
+        }
+        state.cumulative.historyGapReason = `retry_exhausted:${stageRes.reason || 'unknown'}`;
+        finish();
+      } catch (err) {
+        state.cumulative.historyGapReason = `retry_error:${err?.code || 'unknown'}`;
+        finish();
+      }
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
   static async acceptDurableHistoryChunk(context, historyData, options = {}) {
     const { salespersonId, salespersonName } = context || {};
     if (!salespersonId) {
@@ -1951,6 +2185,10 @@ class MessageHandler {
       sessionState.cumulative.rejectedUnstagedMessages =
         (sessionState.cumulative.rejectedUnstagedMessages || 0) + eligibleCount;
       sessionState.cumulative.overflowed = Boolean(stageRes.overflow);
+      sessionState.cumulative.historyGapChunks = (sessionState.cumulative.historyGapChunks || 0) + 1;
+      sessionState.cumulative.historyGapReason = stageRes.reason || 'unknown';
+      sessionState.cumulative.historyGapAt = new Date().toISOString();
+      this._scheduleGapChunkRetry(context, compacted, options, eligibleCount);
 
       const errStatus = (stageRes.reason === 'durable_capacity_exceeded' || stageRes.reason === 'account_capacity_exceeded')
         ? 'Synchronization partially completed'
@@ -1961,6 +2199,14 @@ class MessageHandler {
         historyCoverage: 'partial',
         historySyncCompleted: false,
         rejectedUnstagedMessages: sessionState.cumulative.rejectedUnstagedMessages,
+        historyGaps: {
+          unrecoveredChunks: sessionState.cumulative.historyGapChunks || 0,
+          unrecoveredMessages: sessionState.cumulative.rejectedUnstagedMessages || 0,
+          recoveredChunks: sessionState.cumulative.recoveredGapChunks || 0,
+          lastReason: sessionState.cumulative.historyGapReason || null,
+          lastAt: sessionState.cumulative.historyGapAt || null,
+          backlogVerified: null,
+        },
         error: `Could not durably stage ${eligibleCount} recent message(s): ${stageRes.reason}`,
         lastSyncAt: new Date().toISOString(),
       };
@@ -1983,7 +2229,7 @@ class MessageHandler {
       (sessionState.cumulative.durableStagedMessages || 0) + (stageRes.duplicate ? 0 : eligibleCount);
 
     console.log(
-      `[WhatsApp Event][${salespersonName || salespersonId}] Durably staged chunk job=${stageRes.jobId} (eligible=${eligibleCount}, dup=${Boolean(stageRes.duplicate)})`
+      `[WhatsApp Event][${opaqueId(salespersonId)}] Durably staged chunk job=${stageRes.jobId} (eligible=${eligibleCount}, dup=${Boolean(stageRes.duplicate)})`
     );
 
     return {
@@ -2337,6 +2583,7 @@ class MessageHandler {
     };
 
     const cum = sessionState.cumulative;
+    await this._rehydrateUnresolvedGap(salespersonId, cum);
     const batchStartIso = new Date().toISOString();
     cum.startDate = cum.startDate ? (cum.startDate < startDate ? cum.startDate : startDate) : startDate;
     cum.endDate = cum.endDate ? (cum.endDate > endDate ? cum.endDate : endDate) : endDate;
@@ -2622,7 +2869,7 @@ class MessageHandler {
 
     const BATCH_SIZE = getHistoryBatchSize();
     console.log(
-      `[MessageHandler][${salespersonName}] Phase 5 bulk-filtered history: ${recentMessages.length}/${messagesReceived} eligible (within ${syncHours}h, batchSize=${BATCH_SIZE}), ${messagesOutsideWindow} aged out, ${messagesInvalidTimestamp} invalid ts, contacts ${relevantContactsProcessed}/${contactsByJid.size}, chats ${relevantChatsProcessed}/${chatsByJid.size}`
+      `[MessageHandler][${opaqueId(salespersonId)}] Phase 5 bulk-filtered history: ${recentMessages.length}/${messagesReceived} eligible (within ${syncHours}h, batchSize=${BATCH_SIZE}), ${messagesOutsideWindow} aged out, ${messagesInvalidTimestamp} invalid ts, contacts ${relevantContactsProcessed}/${contactsByJid.size}, chats ${relevantChatsProcessed}/${chatsByJid.size}`
     );
 
     // 5. Deduplicate & normalize eligible messages, then persist in bounded SQL batch transactions
@@ -2864,10 +3111,14 @@ class MessageHandler {
     const pendingJobsCount = durableQueueStats ? (durableQueueStats.pendingJobs + durableQueueStats.processingJobs + durableQueueStats.retryWaitJobs) : 0;
     const failedJobsCount = durableQueueStats ? durableQueueStats.failedJobs : 0;
     const rejectedUnstagedCount = cum.rejectedUnstagedMessages || 0;
+    const unrecoveredGapChunks = cum.historyGapChunks || 0;
 
     const hasBatchErrors = failedBatchesCount > 0 || failedRowsCount > 0 || failedJobsCount > 0;
-    const hasQueueOverflow = Boolean(options.sessionOverflowed || cum.overflowed || rejectedUnstagedCount > 0);
+    const hasQueueOverflow = Boolean(options.sessionOverflowed || cum.overflowed || rejectedUnstagedCount > 0 || unrecoveredGapChunks > 0);
     const hasUnfinishedBacklog = pendingJobsCount > 0;
+    // The backlog cannot be verified without the durable queue (DB disconnected or stats query failed).
+    // An unverifiable backlog is never reported as complete.
+    const backlogUnverified = durableQueueStats === null;
 
     // 6. Determine honest completion & coverage semantics (Task 9, 14 & 15)
     const hasExplicitRecentComplete =
@@ -2891,6 +3142,10 @@ class MessageHandler {
       historySyncCompleted = false;
       historyCoverage = 'partial';
       finalStatus = 'Processing history';
+    } else if (backlogUnverified) {
+      historySyncCompleted = false;
+      historyCoverage = 'partial';
+      finalStatus = 'Syncing recent history (partial)';
     } else if (hasExplicitRecentComplete || (isStandaloneInvocation && recentMessages.length > 0)) {
       historySyncCompleted = true;
       historyCoverage = cum.messagesWithinWindow > 0 || messagesSaved > 0 ? 'complete' : 'no_recent_messages';
@@ -2932,6 +3187,14 @@ class MessageHandler {
       historyCoverage,
       historySyncCompleted,
       overflow: hasQueueOverflow,
+      historyGaps: {
+        unrecoveredChunks: unrecoveredGapChunks,
+        unrecoveredMessages: rejectedUnstagedCount,
+        recoveredChunks: cum.recoveredGapChunks || 0,
+        lastReason: cum.historyGapReason || null,
+        lastAt: cum.historyGapAt || null,
+        backlogVerified: !backlogUnverified,
+      },
       droppedMessages: options.sessionDroppedMessages ?? cum.droppedMessages ?? 0,
       droppedChunks: options.sessionDroppedChunks ?? cum.droppedChunks ?? 0,
       lastBatch: {
@@ -2979,7 +3242,7 @@ class MessageHandler {
     });
 
     console.log(
-      `[WhatsApp Event][${salespersonName}] ${finalStatus} (${historyCoverage}): ${messagesSaved} saved, ${messagesSkippedDuplicate} dupes skipped, ${failedRowsCount} failed, ${dbOpCounter.count} total SQL round trips.`
+      `[WhatsApp Event][${opaqueId(salespersonId)}] ${finalStatus} (${historyCoverage}): ${messagesSaved} saved, ${messagesSkippedDuplicate} dupes skipped, ${failedRowsCount} failed, ${dbOpCounter.count} total SQL round trips.`
     );
 
     const queueStats = historySyncQueue.getMetrics();
@@ -3133,7 +3396,7 @@ class MessageHandler {
     };
 
     const identityMerges = [];
-    const { result: txData, meta: txMeta } = await db.withTransaction(async (rawTxClient) => {
+    const { result: txData, meta: txMeta } = await db.withBackgroundTransaction(async (rawTxClient) => {
       const txClient = {
         query: (sqlText, sqlParams) => {
           const cat = classifySqlOperation(sqlText);

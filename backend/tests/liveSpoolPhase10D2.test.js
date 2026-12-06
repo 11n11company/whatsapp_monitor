@@ -31,6 +31,17 @@ const REP_B = '22222222-2222-4222-8222-222222222222';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let dbDown = false;
+
+// Failed attempts during an outage set a retry backoff (D-24); recovery is verified by replaying until the records arrive, bounded at 10 s.
+async function replayUntil(predicate, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await MessageHandler.replayLiveSpool();
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return predicate();
+}
 let sessionEpoch = { [REP_A]: 1, [REP_B]: 1 };
 const persisted = [];
 const persistAttempts = [];
@@ -125,7 +136,7 @@ async function run() {
     dbDown = false;
     persisted.length = 0;
     events.length = 0;
-    await MessageHandler.replayLiveSpool();
+    await replayUntil(() => persisted.some((p) => p.messageId === 'ACC_A') && persisted.some((p) => p.messageId === 'ACC_B'));
     const a = persisted.find((p) => p.messageId === 'ACC_A');
     const b = persisted.find((p) => p.messageId === 'ACC_B');
     assert('T4 two accounts each recover their own message', a?.salespersonId === REP_A && b?.salespersonId === REP_B);
@@ -136,8 +147,7 @@ async function run() {
     await MessageHandler.handleMessagesUpsert(ctxFor(REP_A), { type: 'notify', messages: [msg('IN_1', 'incoming'), msg('OUT_2', 'outgoing', { fromMe: true })] });
     dbDown = false;
     persisted.length = 0;
-    await MessageHandler.replayLiveSpool();
-    await MessageHandler.replayLiveSpool();
+    await replayUntil(() => persisted.some((p) => p.messageId === 'IN_1') && persisted.some((p) => p.messageId === 'OUT_2'));
     assert('T5 incoming message is recovered as incoming', persisted.some((p) => p.messageId === 'IN_1' && p.isFromMe === false));
     assert('T5 outgoing message is recovered as outgoing', persisted.some((p) => p.messageId === 'OUT_2' && p.isFromMe === true));
 

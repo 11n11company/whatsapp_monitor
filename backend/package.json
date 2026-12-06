@@ -10,7 +10,7 @@
     "seed": "node src/scripts/seed.js",
     "admin:reset": "node src/scripts/resetAdminPassword.js",
     "clean:data": "node src/scripts/cleanTestData.js",
-    "test": "node tests/dbConfig.test.js && node tests/migration.test.js && node tests/auth.test.js && node tests/salespersons.test.js && node tests/persistence.test.js && node tests/whatsapp.test.js && node tests/baileys.test.js && node tests/messages.test.js && node tests/chatViewer.test.js && node tests/reliability.test.js && node tests/productionAudit.test.js && node tests/pilotVerification.test.js && node tests/cleanDataAudit.test.js && node tests/phase11_identity_and_realtime.test.js && node tests/phase12_fast_qr_and_sync.test.js && node tests/phase13_pwa_and_responsive.test.js && node tests/historySyncPipeline.test.js && node tests/upgradeVerification.test.js && node tests/phase2_fast_connection.test.js && node tests/phase3_recent_history.test.js && node tests/phase4_bulk_persistence.test.js && node tests/phase5_background_queue.test.js && node tests/phase6_auth_persistence.test.js && node tests/phase7_sse_and_health.test.js",
+    "test": "node scripts/testing/runApprovedDb.js",
     "test:phase7b": "node tests/phase4_postgres_integration.test.js && node tests/phase7b_recovery_integration.test.js && node tests/phase7b_auth_durability_integration.test.js",
     "test:phase8": "node tests/phase8_correctness_and_migration.test.js",
     "test:auth": "node tests/auth.test.js",
@@ -26,7 +26,9 @@
     "test:clean": "node tests/cleanDataAudit.test.js",
     "test:phase11": "node tests/phase11_identity_and_realtime.test.js",
     "test:phase12": "node tests/phase12_fast_qr_and_sync.test.js",
-    "test:phase13": "node tests/phase13_pwa_and_responsive.test.js"
+    "test:phase13": "node tests/phase13_pwa_and_responsive.test.js",
+    "test:phase14": "node tests/phase14_atomic_live_persistence.test.js && node tests/phase14_append_recovery.test.js && node tests/phase14_connection_recovery.test.js",
+    "test:approved": "node scripts/testing/runApprovedDb.js"
   },
   "keywords": [
     "whatsapp-monitor",
@@ -38,7 +40,7 @@
   "author": "WhatsApp Monitor Team",
   "license": "ISC",
   "dependencies": {
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
@@ -52,5 +54,10 @@
   },
   "devDependencies": {
     "nodemon": "^3.1.0"
+  },
+  "overrides": {
+    "@whiskeysockets/baileys": {
+      "ws": "8.23.0"
+    }
   }
 }

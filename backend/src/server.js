@@ -16,13 +16,14 @@ async function startServer() {
   console.log(`Environment: ${config.env}`);
   console.log(`Configured Port: ${config.port}`);
 
-  // Validate production security configuration
-  const securityIssues = config.validateProductionConfig();
-  if (securityIssues.length > 0) {
-    console.warn('========================================================');
-    console.warn('  PRODUCTION SECURITY NOTICE:');
-    securityIssues.forEach((issue) => console.warn(`  - [WARN] ${issue}`));
-    console.warn('========================================================');
+  // Fail closed: in production, missing/default/weak secrets stop boot before any listener or worker starts
+  try {
+    config.assertProductionConfig();
+  } catch (configErr) {
+    console.error('========================================================');
+    console.error(`  ${configErr.message}`);
+    console.error('========================================================');
+    process.exit(1);
   }
 
   // Start HTTP server immediately so cloud platforms (Railway, Render, AWS) never 502

@@ -17,6 +17,7 @@ const { opaqueAccountId, elapsedSince } = require('./syncDiagnostics');
 // Accurate sync states; 'delayed' is shown after this long without any history event (recovery timeout unchanged).
 const HISTORY_DELAYED_STATUS_MS = 30000;
 const liveDiag = require('../../utils/liveDiagnostics');
+const syncHealth = require('./syncHealth');
 const config = require('../../config/env');
 const { LeaseRetryScheduler } = require('./LeaseRetryScheduler');
 
@@ -136,12 +137,48 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Diagnostic only: records whether Baileys' event buffer is active at socket open. No flush is performed:
-   * the buffer that delays history starts later (on receivedPendingNotifications), after 'open', so an
-   * open-time flush cannot release it and would only interfere with Baileys' buffering contract.
+   * Automatic recovery after reconnect exhaustion (D-11): capped exponential backoff with +/-20% jitter
+   * (15 s doubling, 5 min cap). Uses stored credentials only; never clears auth and never runs for logout,
+   * revoked ownership or explicit disconnect (those paths do not reach this code or cancel the timer).
+   */
+  _scheduleExhaustedRecovery(sessionContext, salespersonId) {
+    const attempt = (sessionContext.recoveryAttempts || 0) + 1;
+    sessionContext.recoveryAttempts = attempt;
+    const base = Math.min(15000 * Math.pow(2, attempt - 1), 5 * 60 * 1000);
+    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+    sessionContext.message = `Automatic recovery scheduled in ${Math.round(delay / 1000)}s (attempt ${attempt}).`;
+    perfLogger.logPerf('wa.connection.recovery_scheduled', { salespersonId, attempt, delayMs: delay });
+    clearTimeout(sessionContext.reconnectTimer);
+    sessionContext.reconnectTimer = setTimeout(async () => {
+      if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
+        return;
+      }
+      sessionContext.reconnectAttempts = 0;
+      sessionContext.status = 'Connecting';
+      sessionContext.message = `Automatic recovery attempt ${attempt}: reconnecting with stored credentials...`;
+      perfLogger.logPerf('wa.connection.recovery_attempt', { salespersonId, attempt });
+      try {
+        this.disposeSocket(sessionContext);
+        await this.spawnSocket(sessionContext);
+      } catch (err) {
+        // Failed to start a socket: keep recovering (the next attempt has a longer delay)
+        if (!sessionContext.cancelled && this.activeSessions.get(salespersonId) === sessionContext) {
+          perfLogger.logPerf('wa.connection.recovery_failed', { salespersonId, attempt, code: err?.code || 'unknown' });
+          this._scheduleExhaustedRecovery(sessionContext, salespersonId);
+        }
+      }
+    }, delay);
+  }
+
+  /**
+   * Diagnostic only: records whether Baileys' event buffer is active at socket open. No flush is performed.
+   * Baileys buffers messages.upsert for live notify messages as well as history while it awaits the offline or
+   * history notification (buffer-hold cause D-01), so live messages can be delayed by Baileys, not by this app.
+   * An open-time flush would bypass Baileys' buffering contract, so none is done here.
    */
   _logBufferStateAtOpen(sessionContext, salespersonId) {
     try {
+      this._ensureSyncObservers(sessionContext);
       perfLogger.logPerf('wa.history.buffer_state_at_open', {
         acct: opaqueAccountId(salespersonId),
         buffering: sessionContext.socket?.ev?.isBuffering?.() === true,
@@ -152,9 +189,78 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     }
   }
 
+  /**
+   * Read-only sync observers for one socket generation (checkpoint E). Diagnostics only: nothing here flushes
+   * Baileys buffers. The buffer sampler runs only while history is pending, is bounded, and is cancelled on
+   * teardown. The offline observer adds a read-only listener on the websocket.
+   */
+  _ensureSyncObservers(sessionContext) {
+    if (!sessionContext) return;
+    const socket = sessionContext.socket;
+    if (!socket) return;
+    if (sessionContext._syncObservedSocket !== socket) {
+      this._stopSyncObservers(sessionContext);
+      sessionContext._syncObservedSocket = socket;
+      sessionContext._offlineNotifications = 0;
+      sessionContext._offlineDetach = syncHealth.observeOfflineNotifications(socket.ws, (n) => {
+        sessionContext._offlineNotifications = (sessionContext._offlineNotifications || 0) + n;
+      });
+    }
+    const pending = sessionContext.historySyncCompleted !== true;
+    if (pending && !sessionContext._bufferSampler && process.env.WA_BUFFER_SAMPLING !== 'false') {
+      sessionContext._bufferSampler = new syncHealth.BufferHoldSampler(socket).start();
+    } else if (!pending && sessionContext._bufferSampler && sessionContext._bufferSampler.running) {
+      sessionContext._lastBufferSummary = sessionContext._bufferSampler.stop('history_completed').summary();
+      sessionContext._bufferSampler = null;
+    }
+  }
+
+  _stopSyncObservers(sessionContext) {
+    if (!sessionContext) return;
+    try { sessionContext._offlineDetach?.(); } catch { /* observer teardown must not throw */ }
+    sessionContext._offlineDetach = null;
+    sessionContext._syncObservedSocket = null;
+    if (sessionContext._bufferSampler) {
+      try {
+        sessionContext._lastBufferSummary = sessionContext._bufferSampler.stop('teardown').summary();
+      } catch { /* sampler teardown must not throw */ }
+      sessionContext._bufferSampler = null;
+    }
+  }
+
+  /** Bounded sync-state snapshot for diagnostics: enums, counters and sampled estimates only. */
+  _syncStateSnapshot(ctx) {
+    const transportOpen = this._transportState(ctx.socket) === 'open';
+    const authDurable = syncHealth.authDurableFromCoordinator(ctx.authState?.coordinator);
+    const state = syncHealth.deriveSyncState({
+      transportOpen,
+      authDurable,
+      historySyncCompleted: ctx.historySyncCompleted === true,
+      listenerRegistered: ctx.listenerRegistered === true,
+      socketCurrent: Boolean(ctx.socket) && (typeof ctx.isSocketCurrent !== 'function' || ctx.isSocketCurrent()),
+      degradedReasons: Number(ctx.reconnectAttempts || 0) > 0 && ctx.status !== 'Connected' ? ['reconnecting'] : [],
+    });
+    const bufferSummary = ctx._bufferSampler ? ctx._bufferSampler.summary() : (ctx._lastBufferSummary || null);
+    return {
+      syncState: state.state,
+      transportConnected: state.transportConnected,
+      authDurable: state.authDurable,
+      historyPending: state.historyPending,
+      monitoringActive: state.monitoringActive,
+      degradedReasons: state.degradedReasons.join(',') || undefined,
+      accountSyncCounter: syncHealth.readAccountSyncCounter(ctx.authState?.state?.creds),
+      offlineNotifications: ctx._offlineNotifications || 0,
+      bufferEstHoldMsP50: bufferSummary?.estHoldMsP50 ?? null,
+      bufferEstHoldMsMax: bufferSummary?.estHoldMsMax ?? null,
+      bufferSamples: bufferSummary?.samples ?? 0,
+      bufferResolutionMs: bufferSummary?.resolutionMs ?? null,
+    };
+  }
+
   /** Clears both history timers. Called on every teardown so stale callbacks cannot run. */
   _clearHistoryTimers(sessionContext) {
     if (!sessionContext) return;
+    this._stopSyncObservers(sessionContext);
     if (sessionContext.historyDelayTimer) clearTimeout(sessionContext.historyDelayTimer);
     if (sessionContext.historyTimer) clearTimeout(sessionContext.historyTimer);
     sessionContext.historyDelayTimer = null;
@@ -650,6 +756,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         lastPersistAgeMs: liveDiag.ageMs(marks.lastPersistAt),
         spoolPending: getLiveSpool().countPending(sp),
         mediaQueueDepth: queueDepth,
+        ...this._syncStateSnapshot(ctx),
       });
     }
   }
@@ -907,7 +1014,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           await fs.promises.rm(sessionDir, { recursive: true, force: true });
         }
       } catch (err) {
-        console.warn(`[Baileys][${salespersonName}] Explicit auth disk reset notice:`, err.message);
+        console.warn(`[Baileys][${opaqueAccountId(salespersonId)}] Explicit auth disk reset notice:`, err.message);
       }
     }
 
@@ -975,7 +1082,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         authState = await this.useAuthStateFn(sessionDir, null, salespersonId);
         authInitCalls += 1;
       } catch (err) {
-        console.warn(`[Baileys][${salespersonName}] Corrupt auth cleanup notice:`, err.message);
+        console.warn(`[Baileys][${opaqueAccountId(salespersonId)}] Corrupt auth cleanup notice:`, err.message);
       }
     }
 
@@ -1259,7 +1366,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
               sessionContext.durablyPaired = false;
               sessionContext.credPersistError = err.message;
             }
-            console.error(`[Baileys][${salespersonName}] Failed to save encrypted credentials:`, err.message);
+            console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Failed to save encrypted credentials:`, err.message);
           })
           .finally(() => {
             if (sessionContext.pendingCredsSavePromise === savePromise) {
@@ -1337,7 +1444,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             });
           }
           console.log(
-            `[Baileys][${salespersonName}] messaging-history.set event received: ${msgCount} messages, ${chatCount} chats, ${contactCount} contacts (syncType: ${history?.syncType}, mode: ${this.historySyncMode})`
+            `[Baileys][${opaqueAccountId(salespersonId)}] messaging-history.set event received: ${msgCount} messages, ${chatCount} chats, ${contactCount} contacts (syncType: ${history?.syncType}, mode: ${this.historySyncMode})`
           );
           const chunkResult = await MessageHandler.acceptDurableHistoryChunk(handlerContext, history);
           perfLogger.logPerf('wa.history.chunk_result', {
@@ -1354,7 +1461,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             sinceOpenMs: elapsedSince(sessionContext.perfTimings?.connectedAt),
           });
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in messaging-history.set:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in messaging-history.set:`, err.message);
         }
       });
 
@@ -1386,7 +1493,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           await MessageHandler.handleMessagesUpsert({ ...handlerContext, correlationId: cid }, upsert);
         } catch (err) {
           liveDiag.diag('upsert_failed', { ...upsertFields, code: err?.code || 'unknown' });
-          console.error(`[Baileys][${salespersonName}] Error in messages.upsert:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in messages.upsert:`, err.message);
         }
       });
       sessionContext.listenerRegistered = true;
@@ -1397,7 +1504,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleChatsUpsert(handlerContext, chats);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in chats.upsert:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in chats.upsert:`, err.message);
         }
       });
 
@@ -1406,7 +1513,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleChatsUpsert(handlerContext, chats);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in chats.update:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in chats.update:`, err.message);
         }
       });
 
@@ -1416,7 +1523,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleContactsUpsert(handlerContext, contacts);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in contacts.upsert:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in contacts.upsert:`, err.message);
         }
       });
 
@@ -1425,7 +1532,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleContactsUpsert(handlerContext, contacts);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in contacts.update:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in contacts.update:`, err.message);
         }
       });
 
@@ -1435,7 +1542,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleGroupsUpdate(handlerContext, groups);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in groups.upsert:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in groups.upsert:`, err.message);
         }
       });
 
@@ -1444,7 +1551,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleGroupsUpdate(handlerContext, groups);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in groups.update:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in groups.update:`, err.message);
         }
       });
 
@@ -1454,11 +1561,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         try {
           await MessageHandler.handleLidMappingUpdate(handlerContext, mapping);
         } catch (err) {
-          console.error(`[Baileys][${salespersonName}] Error in lid-mapping.update:`, err.message);
+          console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Error in lid-mapping.update:`, err.message);
         }
       });
     } catch (err) {
-      console.error(`[Baileys][${salespersonName}] Socket spawn error:`, err.message);
+      console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Socket spawn error:`, err.message);
       perfLogger.logPerf('wa.connection.error', {
         salespersonId,
         stage: 'spawnSocket',
@@ -1582,7 +1689,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         });
       }
 
-      console.log(`[Baileys] Successfully paired WhatsApp device for [${salespersonName}]`);
+      console.log(`[Baileys] Successfully paired WhatsApp device for [${opaqueAccountId(salespersonId)}]`);
 
       const credsPersisted = Boolean(
         !sessionContext.credPersistError &&
@@ -1619,6 +1726,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       sessionContext.qrCode = null;
       sessionContext.qrExpiresAt = null;
       sessionContext.reconnectAttempts = 0;
+      sessionContext.recoveryAttempts = 0;
       sessionContext.restartAttempts = 0;
       sessionContext.message = sessionContext.credPersistError
         ? 'Transport connected, but credential durability check failed.'
@@ -1694,7 +1802,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       const isRestartRequired = statusCode === DisconnectReason.restartRequired;
       const shouldReconnect = !isLoggedOut;
 
-      console.log(`[Baileys][${salespersonName}] Connection closed. StatusCode: ${statusCode}. Reconnectable: ${shouldReconnect}`);
+      console.log(`[Baileys][${opaqueAccountId(salespersonId)}] Connection closed. StatusCode: ${statusCode}. Reconnectable: ${shouldReconnect}`);
 
       if (isLoggedOut) {
         // Confirmed logout on device: purge session credentials
@@ -1908,7 +2016,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
           if (sessionContext.perfTimings) {
             sessionContext.perfTimings.socketRestartStartAt = recreateStart;
           }
-          console.log(`[Baileys][${salespersonName}] Fast-restarting socket after 515 restartRequired...`);
+          console.log(`[Baileys][${opaqueAccountId(salespersonId)}] Fast-restarting socket after 515 restartRequired...`);
           await this.spawnSocket(sessionContext);
           perfLogger.logPerf('wa.restart_required.socket_recreated', {
             salespersonId,
@@ -1951,7 +2059,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             if (sessionContext.cancelled || this.activeSessions.get(salespersonId) !== sessionContext) {
               return;
             }
-            console.log(`[Baileys][${salespersonName}] Reconnecting socket...`);
+            console.log(`[Baileys][${opaqueAccountId(salespersonId)}] Reconnecting socket...`);
             this.disposeSocket(sessionContext);
             await this.spawnSocket(sessionContext);
           }, delay);
@@ -1991,6 +2099,11 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
             timestamp: new Date().toISOString(),
           });
 
+          // D-11: a paired account never stays in Error with no retry. Recovery reuses reconnectTimer, so every
+          // teardown path (disconnect, refresh, purge, shutdown, lease eviction) cancels it as well.
+          if (!hasValidQR && (sessionContext.credentialsPersisted || sessionContext.durablyPaired)) {
+            this._scheduleExhaustedRecovery(sessionContext, salespersonId);
+          }
           this.scheduleDatabaseStateSync(sessionContext, { stateVersion });
         }
       }
@@ -2417,7 +2530,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     // If no encrypted credentials exist on disk or in PostgreSQL, we cannot recover; mark Disconnected
     if (!hasDiskCreds && !hasDbCreds) {
-      console.log(`[Baileys][${salespersonName}] No credentials found on disk or database for recovery. Marking Disconnected.`);
+      console.log(`[Baileys][${opaqueAccountId(salespersonId)}] No credentials found on disk or database for recovery. Marking Disconnected.`);
       await this.syncDatabaseState({
         salespersonId,
         status: 'Disconnected',
@@ -2439,7 +2552,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         const leaseCheck = await this._acquireVerifiedSessionLease(salespersonId);
         if (!leaseCheck.ok) {
           console.warn(
-            `[Baileys][${salespersonName}] Recovery blocked (${leaseCheck.errorCode}): ${leaseCheck.message}`
+            `[Baileys][${opaqueAccountId(salespersonId)}] Recovery blocked (${leaseCheck.errorCode}): ${leaseCheck.message}`
           );
           return { outcome: 'skipped', reason: 'lease_blocked' };
         }
@@ -2464,7 +2577,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
         if (db.getStatus().connected) {
           await WhatsAppSessionModel.releaseSessionLease(salespersonId, durableSyncCoordinator.getInstanceId()).catch(() => {});
         }
-        console.log(`[Baileys][${salespersonName}] Unpaired credentials found on disk. Marking Not Connected.`);
+        console.log(`[Baileys][${opaqueAccountId(salespersonId)}] Unpaired credentials found on disk. Marking Not Connected.`);
         await this.syncDatabaseState({
           salespersonId,
           status: 'Not Connected',
@@ -2555,7 +2668,7 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
       }
       return { outcome: 'failed', reason: 'socket_not_started' };
     } catch (err) {
-      console.error(`[Baileys][${salespersonName}] Corrupt/invalid credentials during recovery:`, err.message);
+      console.error(`[Baileys][${opaqueAccountId(salespersonId)}] Corrupt/invalid credentials during recovery:`, err.message);
       // Safe handling of corrupt credentials: do not crash server!
       await this.syncDatabaseState({
         salespersonId,

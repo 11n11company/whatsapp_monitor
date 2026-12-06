@@ -89,8 +89,8 @@ async function runProductionAuditSuite() {
     const dbStatus = await db.testConnection();
     assert('PostgreSQL connection is healthy and reporting active', dbStatus.connected === true);
     assert(
-      'Connected database name matches expected local target ("whatsapp_monitor" or "whatsapp_monitor_test")',
-      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test'
+      'Connected database name matches an expected local target ("whatsapp_monitor", "whatsapp_monitor_test", or the approved "whatsapp_monitor_phase10f_test")',
+      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test' || dbStatus.database === 'whatsapp_monitor_phase10f_test'
     );
 
     // Verify all 7 core tables exist

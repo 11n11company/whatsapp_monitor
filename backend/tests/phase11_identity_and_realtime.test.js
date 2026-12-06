@@ -22,6 +22,9 @@ const config = require('../src/config/env');
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');
 const MessageModel = require('../src/models/messageModel');
+// Identity tests use a fresh salesperson. Disable the Phase 12 first-connection gate (covered by
+// initialSelectionAndParticipants) so unselected contacts are not skipped before identity rules run.
+process.env.WA_INITIAL_CUSTOMER_LIMIT = '0';
 const MessageHandler = require('../src/services/whatsapp/MessageHandler');
 const { createStreamTicket } = require('../src/middleware/authMiddleware');
 
@@ -46,10 +49,12 @@ async function runPhase11Tests() {
   await db.testConnection();
 
   const salespersonId = require('crypto').randomUUID();
+  // Unique per run: phone_number is a unique index, so a fixed number collides with rows from earlier runs
+  const testPhone = `+1555${String(Math.floor(1000000 + Math.random() * 8999999))}`;
   const repContext = {
     salespersonId,
     salespersonName: 'Test Salesperson',
-    salespersonPhone: '+15550000000',
+    salespersonPhone: testPhone,
   };
 
   try {
@@ -58,7 +63,7 @@ async function runPhase11Tests() {
       `INSERT INTO salespersons (id, name, phone_number, is_active, connection_status)
        VALUES ($1, $2, $3, true, 'Connected')
        ON CONFLICT (id) DO UPDATE SET is_active = true, connection_status = 'Connected';`,
-      [salespersonId, 'Test Salesperson', '+15550000000']
+      [salespersonId, 'Test Salesperson', testPhone]
     );
 
     // ====================================================================

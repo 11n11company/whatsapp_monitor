@@ -86,11 +86,8 @@ const generalLimiter = rateLimit({
   max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) =>
-    config.env === 'test' ||
-    req.path.startsWith('/health') ||
-    req.path === '/api/health' ||
-    req.path.includes('/live-stream'),
+  // D-31: public health endpoints are rate limited like other API routes (only SSE streams are exempt)
+  skip: (req) => config.env === 'test' || req.path.includes('/live-stream'),
   message: {
     success: false,
     message: 'Too many requests from this IP, please try again later.',

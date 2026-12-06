@@ -21,6 +21,8 @@ class SharedSSEManager {
     this.seenEventOrder = [];
     this.seenEventSet = new Set();
     this.hasConnectedOnce = false;
+    // Last stable event ID seen on this stream. Sent on reconnect so the server can replay what was missed.
+    this.lastEventId = null;
     this.activeLifecycleBound = false;
 
     this.metrics = {
@@ -124,6 +126,8 @@ class SharedSSEManager {
     }
 
     if (payload.type === 'reconcile_required') {
+      // The server could not prove continuity. Start from a clean position; the refetch covers what was missed.
+      this.lastEventId = null;
       this._emitReconcile(payload.reason || 'server_backpressure');
       return;
     }
@@ -229,7 +233,7 @@ class SharedSSEManager {
       // Close stale socket if any appeared while ticket request ran
       this._teardownSocket();
 
-      const url = whatsappAPI.getLiveStreamUrl(ticket);
+      const url = whatsappAPI.getLiveStreamUrl(ticket, this.lastEventId);
       const es = new EventSource(url);
       this.eventSource = es;
       this.metrics.connectionsOpened++;
@@ -248,6 +252,7 @@ class SharedSSEManager {
       es.onmessage = (evt) => {
         if (this.eventSource !== es) return;
         try {
+          if (evt.lastEventId) this.lastEventId = evt.lastEventId;
           const data = JSON.parse(evt.data);
           this._dispatchPayload(data);
         } catch {
@@ -275,6 +280,7 @@ class SharedSSEManager {
     this._teardownSocket();
     this.reconnectAttempts = 0;
     this.hasConnectedOnce = false;
+    this.lastEventId = null;
     this.seenEventOrder = [];
     this.seenEventSet.clear();
     if (reason === 'unauthorized') {

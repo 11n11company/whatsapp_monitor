@@ -70,7 +70,7 @@ class MediaController {
       const range = req.headers.range;
 
       // Safe Audit Logging (No secrets, no tokens, no sensitive parameters logged)
-      console.log(`[AUDIT] Media stream accessed: ${mediaId} (${record.file_name}) by admin [${req.user?.username || 'authorized'}]`);
+      console.log(`[AUDIT] Media stream accessed: ${mediaId} by admin [${req.user?.id || 'authorized'}]`);
 
       if (range) {
         const parts = range.replace(/bytes=/, '').split('-');

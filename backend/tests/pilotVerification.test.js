@@ -19,6 +19,8 @@ const app = require('../src/app');
 const config = require('../src/config/env');
 const db = require('../src/config/db');
 const SalespersonModel = require('../src/models/salespersonModel');
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
+const WhatsAppSessionModel = require('../src/models/whatsappSessionModel');
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');
 const MessageModel = require('../src/models/messageModel');
@@ -95,8 +97,8 @@ async function runPilotVerificationSuite() {
     const dbStatus = await db.testConnection();
     assert('Connected to real PostgreSQL instance', dbStatus.connected === true);
     assert(
-      'Target database matches expected local target ("whatsapp_monitor" or "whatsapp_monitor_test")',
-      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test'
+      'Target database matches an expected local target ("whatsapp_monitor", "whatsapp_monitor_test", or the approved "whatsapp_monitor_phase10f_test")',
+      dbStatus.database === 'whatsapp_monitor' || dbStatus.database === 'whatsapp_monitor_test' || dbStatus.database === 'whatsapp_monitor_phase10f_test'
     );
     assert('In-memory fallback flag is false', !dbStatus.fallback);
 
@@ -191,6 +193,11 @@ async function runPilotVerificationSuite() {
     // 5. Incoming & Outgoing Message Flow (Pilot Account)
     // ====================================================================
     console.log('\n  [Section 5] Incoming & Outgoing Message Ingestion:');
+    // The disconnect above released this worker's lease (production behavior). Re-acquire it through the normal
+    // path to simulate an authorized worker persisting messages for this account.
+    await acquireFixtureLease(pilotRep.id);
+    // The worker writes with the current durable account epoch (as the live session context does)
+    const pilotEpoch = Number((await WhatsAppSessionModel.findBySalespersonId(pilotRep.id))?.account_epoch || 1);
     const customerJid = `1555987${pilotSuffix}@s.whatsapp.net`;
     const customerPhone = `+1555987${pilotSuffix}`;
 
@@ -209,7 +216,7 @@ async function runPilotVerificationSuite() {
     };
 
     const incomingResults = await MessageHandler.handleMessagesUpsert(
-      { salespersonId: pilotRep.id, salespersonPhone: pilotRep.phone_number, salespersonName: pilotRep.name },
+      { salespersonId: pilotRep.id, salespersonPhone: pilotRep.phone_number, salespersonName: pilotRep.name, accountEpoch: pilotEpoch },
       { type: 'notify', messages: [incomingMsg] }
     );
     assert('Incoming message successfully processed by MessageHandler', incomingResults.length === 1 && incomingResults[0].message);
@@ -236,7 +243,7 @@ async function runPilotVerificationSuite() {
     };
 
     const outgoingResults = await MessageHandler.handleMessagesUpsert(
-      { salespersonId: pilotRep.id, salespersonPhone: pilotRep.phone_number, salespersonName: pilotRep.name },
+      { salespersonId: pilotRep.id, salespersonPhone: pilotRep.phone_number, salespersonName: pilotRep.name, accountEpoch: pilotEpoch },
       { type: 'notify', messages: [outgoingMsg] }
     );
     assert('Outgoing message successfully processed by MessageHandler', outgoingResults.length === 1 && outgoingResults[0].message);
@@ -307,6 +314,7 @@ async function runPilotVerificationSuite() {
     }
 
   } finally {
+    await releaseFixtureLeases();
     server.close();
   }
 

@@ -64,6 +64,10 @@ async function runPhase4Tests() {
   const tempRoot = path.resolve(__dirname, '../storage/test_phase4_sessions');
 
   const origWithTx = db.withTransaction;
+  // Background history batches use db.withBackgroundTransaction (admission control). Route it through the
+  // same export so the transaction fault injection below still applies to the code under test.
+  const origWithBg = db.withBackgroundTransaction;
+  db.withBackgroundTransaction = (cb) => db.withTransaction(cb);
   const origQuery = db.query;
 
   try {
@@ -400,10 +404,12 @@ async function runPhase4Tests() {
     );
     const singleCustUpdated = await CustomerModel.findBySalespersonAndWhatsAppId(singleRep.id, '15551110999@s.whatsapp.net');
     const preOldStillThere = await MessageModel.findBySalespersonAndWhatsAppMessageId(singleRep.id, 'PRE_OLD_1');
-    assert('41–45. Single batch, 72h cutoff, null ts reject, old DB record kept & PUSH_NAME enriched',
+    // Approved name policy: saved contact > meaningful existing profile name > PUSH_NAME (only fills a missing/placeholder name).
+    // The seeded 'Pre Old Rep' is a meaningful existing name, so PUSH_NAME must NOT overwrite it.
+    assert('41–45. Single batch, 72h cutoff, null ts reject, old DB record kept & existing meaningful name preserved against PUSH_NAME',
       singleRes.messagesSaved === 1 &&
       Boolean(preOldStillThere) &&
-      singleCustUpdated?.display_name === 'Updated Push Name'
+      singleCustUpdated?.display_name === 'Pre Old Rep'
     );
 
     // 46, 47, 48. Phase 2 fast QR + 515 restart + Phase 3 recent policy regression
@@ -444,6 +450,7 @@ async function runPhase4Tests() {
     failed++;
   } finally {
     db.withTransaction = origWithTx;
+    db.withBackgroundTransaction = origWithBg;
     db.query = origQuery;
     delete process.env.WA_HISTORY_BATCH_SIZE;
     for (const id of createdRepIds) {

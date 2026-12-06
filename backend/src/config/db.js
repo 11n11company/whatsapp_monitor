@@ -61,6 +61,10 @@ if (config.db.url && (!poolConfig.host || poolConfig.host === 'localhost')) {
 
 pool = new Pool(poolConfig);
 
+if (config.db.ssl && config.db.sslVerified === false) {
+  console.warn('[DB TLS] Connected without certificate verification (no DB_SSL_CA_FILE or DB_SSL_CA configured). Configure a CA to enable verification.');
+}
+
 // Catch unexpected idle client errors without crashing the process
 pool.on('error', (err) => {
   const sanitized = sanitizeError(err.message);
@@ -1536,6 +1540,53 @@ async function ping() {
  * Never falls back to mockStore when NODE_ENV === 'production' or DB_REQUIRE_REAL === 'true'.
  * In non-prod offline mode, snapshots & restores mockStore on rollback to mirror ACID semantics.
  */
+// Admission control (D-17): background work (history batches, job completion) may hold at most
+// WA_DB_BACKGROUND_MAX connections at once, so live persistence keeps the rest of the pool (default 4 of 10).
+const BACKGROUND_MAX = (() => {
+  const raw = parseInt(process.env.WA_DB_BACKGROUND_MAX || '4', 10);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 8 ? raw : 4;
+})();
+let backgroundActive = 0;
+const backgroundWaiters = [];
+
+async function acquireBackgroundSlot() {
+  if (backgroundActive < BACKGROUND_MAX) {
+    backgroundActive++;
+    return;
+  }
+  await new Promise((resolve) => backgroundWaiters.push(resolve));
+}
+
+function releaseBackgroundSlot() {
+  const next = backgroundWaiters.shift();
+  if (next) next();
+  else backgroundActive = Math.max(0, backgroundActive - 1);
+}
+
+/** Like withTransaction, but waits for a background slot first so live persistence keeps pool capacity. */
+async function withBackgroundTransaction(callback) {
+  await acquireBackgroundSlot();
+  try {
+    return await withTransaction(callback);
+  } finally {
+    releaseBackgroundSlot();
+  }
+}
+
+/** Pool and admission metrics for diagnostics (counts only, no SQL or data). */
+function getPoolStats() {
+  if (!pool) return null;
+  return {
+    total: pool.totalCount,
+    idle: pool.idleCount,
+    waiting: pool.waitingCount,
+    max: poolConfig.max,
+    backgroundActive,
+    backgroundWaiting: backgroundWaiters.length,
+    backgroundMax: BACKGROUND_MAX,
+  };
+}
+
 async function withTransaction(callback) {
   const acquireStart = Date.now();
 
@@ -1617,6 +1668,8 @@ module.exports = {
   pool,
   query,
   withTransaction,
+  withBackgroundTransaction,
+  getPoolStats,
   testConnection,
   ping,
   isConnectionError,

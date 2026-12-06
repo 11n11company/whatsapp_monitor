@@ -57,6 +57,32 @@ function fsyncDir(dir) {
   }
 }
 
+const fsp = fs.promises;
+
+/** Async counterpart of writeDurable: resolves only after the file fsync. Runs on the libuv threadpool. */
+async function writeDurableAsync(file, buffer) {
+  const fh = await fsp.open(file, 'w');
+  try {
+    await fh.write(buffer, 0, buffer.length, 0);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Async directory fsync; unsupported on some platforms (e.g. Windows), where file fsync still applies. */
+async function fsyncDirAsync(dir) {
+  let fh = null;
+  try {
+    fh = await fsp.open(dir, 'r');
+    await fh.sync();
+  } catch {
+    // Directory fsync unsupported here
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
 function writeDurable(file, buffer) {
   const fd = fs.openSync(file, 'w');
   try {
@@ -64,6 +90,17 @@ function writeDurable(file, buffer) {
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+const QUARANTINE_BUCKETS = new Set(['rejected', 'corrupt']);
+const USAGE_RESCAN_MS = 60000;
+
+function safeSize(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
   }
 }
 
@@ -75,6 +112,58 @@ class LiveMessageSpool {
     this.maxBytes = maxBytes ?? (Number.isFinite(mb) && mb > 0 ? mb : DEFAULT_MAX_MB) * 1024 * 1024;
     this.requireVolume = requireVolume;
     this.leftoversRecovered = false;
+    // Incremental accounting (D-04): pending bytes (spool + temp) cap staging; quarantine is tracked separately
+    // and never blocks staging. Rescanned from disk at most once per USAGE_RESCAN_MS.
+    this._usage = null;
+    // Per-account index of next-attempt times (D-05): records known not due are never decrypted again
+    this._dueIndex = new Map();
+  }
+
+  _indexFor(salespersonId) {
+    let idx = this._dueIndex.get(salespersonId);
+    if (!idx) {
+      idx = new Map();
+      this._dueIndex.set(salespersonId, idx);
+    }
+    return idx;
+  }
+
+  /** Full physical scan split into pending (spool and temp files) and quarantine buckets. */
+  _scanUsage() {
+    const usage = { pending: 0, quarantine: 0, scannedAt: Date.now() };
+    if (!this.dir || !fs.existsSync(this.dir)) return usage;
+    for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
+      const full = path.join(this.dir, entry.name);
+      if (entry.isDirectory()) {
+        usage[QUARANTINE_BUCKETS.has(entry.name) ? 'quarantine' : 'pending'] += this._bytesUsed(full);
+      } else {
+        try {
+          usage.pending += fs.statSync(full).size;
+        } catch {
+          // removed concurrently
+        }
+      }
+    }
+    return usage;
+  }
+
+  _ensureUsage() {
+    if (!this._usage || Date.now() - this._usage.scannedAt > USAGE_RESCAN_MS) {
+      this._usage = this._scanUsage();
+    }
+    return this._usage;
+  }
+
+  /** Diagnostics: accounted bytes (no directory walk unless the periodic rescan is due). */
+  usage() {
+    const u = this._ensureUsage();
+    return {
+      pendingBytes: u.pending,
+      quarantineBytes: u.quarantine,
+      physicalBytes: u.pending + u.quarantine,
+      inflightBytes: this._inflightBytes || 0,
+      maxBytes: this.maxBytes,
+    };
   }
 
   /**
@@ -163,23 +252,97 @@ class LiveMessageSpool {
    * @param {Object} record {salespersonId, accountEpoch, pairedJid, rawMsg}
    * @returns {string} record id
    */
-  stage(record) {
+  /** Cached availability (5 s) so per-message staging does not repeat filesystem probes. Throws when unavailable. */
+  _assertAvailable() {
+    const now = Date.now();
+    if (!this._availability || now - this._availability.at > 5000) {
+      this._availability = { at: now, st: this.status() };
+    }
+    if (!this._availability.st.available) {
+      const reason = this._availability.st.reason;
+      // Key problems keep their specific codes (callers and tests match on them)
+      const code = reason === 'encryption_key_missing' || reason === 'encryption_key_invalid' ? reason : 'SPOOL_UNAVAILABLE';
+      throw Object.assign(new Error(`live spool unavailable: ${reason}`), { code });
+    }
+  }
+
+  /** Builds the encrypted record and its paths. Pure: no filesystem access. */
+  _buildStage(record) {
+    this._assertAvailable();
     const id = crypto.randomUUID();
     const dir = this._accountDir(record.salespersonId);
     const payload = sessionCrypto.encrypt(
       Buffer.from(JSON.stringify({ ...record, id, createdAt: new Date().toISOString(), attempts: 0, nextAttemptAt: 0 }), 'utf8'),
       spoolKey()
     );
-    if (this._bytesUsed() + payload.length > this.maxBytes) {
+    return { id, dir, payload, tmp: path.join(dir, `${id}${TMP_EXT}`), finalPath: path.join(dir, `${id}${SPOOL_EXT}`) };
+  }
+
+  /**
+   * Reserves capacity for in-flight writes so concurrent stages cannot overshoot maxBytes.
+   * Physical accounting (checkpoint D): pending records, temporary files, quarantine and in-flight writes all count
+   * against the cap. Quarantine is never deleted automatically, so once it fills the cap staging refuses with an
+   * explicit SPOOL_FULL instead of exceeding the disk budget. Operators must drain quarantine manually.
+   */
+  _reserveCapacity(bytes) {
+    const usage = this._ensureUsage();
+    const physical = usage.pending + (usage.quarantine || 0) + (this._inflightBytes || 0);
+    if (physical + bytes > this.maxBytes) {
       throw Object.assign(new Error('live spool capacity exceeded'), { code: 'SPOOL_FULL' });
     }
-    fs.mkdirSync(dir, { recursive: true });
-    const tmp = path.join(dir, `${id}${TMP_EXT}`);
-    const finalPath = path.join(dir, `${id}${SPOOL_EXT}`);
-    writeDurable(tmp, payload);
-    fs.renameSync(tmp, finalPath);
-    fsyncDir(dir);
-    return id;
+    this._inflightBytes = (this._inflightBytes || 0) + bytes;
+    return usage;
+  }
+
+  _commitStaged(record, usage, id, bytes) {
+    this._inflightBytes -= bytes;
+    usage.pending += bytes;
+    this._indexFor(record.salespersonId).set(`${id}${SPOOL_EXT}`, 0);
+  }
+
+  _abortStaged(bytes) {
+    this._inflightBytes -= bytes;
+  }
+
+  /** Synchronous durable stage (tests and tools). Resolves only after file fsync, rename and directory fsync. */
+  stage(record) {
+    const s = this._buildStage(record);
+    const bytes = s.payload.length;
+    const usage = this._reserveCapacity(bytes);
+    try {
+      fs.mkdirSync(s.dir, { recursive: true });
+      writeDurable(s.tmp, s.payload);
+      fs.renameSync(s.tmp, s.finalPath);
+      fsyncDir(s.dir);
+    } catch (err) {
+      this._abortStaged(bytes);
+      try { fs.unlinkSync(s.tmp); } catch { /* already gone */ }
+      throw err;
+    }
+    this._commitStaged(record, usage, s.id, bytes);
+    return s.id;
+  }
+
+  /**
+   * Hot-path durable stage: same guarantees as stage(), but file IO runs off the event loop.
+   * Resolves only after file fsync, rename and directory fsync.
+   */
+  async stageAsync(record) {
+    const s = this._buildStage(record);
+    const bytes = s.payload.length;
+    const usage = this._reserveCapacity(bytes);
+    try {
+      await fsp.mkdir(s.dir, { recursive: true });
+      await writeDurableAsync(s.tmp, s.payload);
+      await fsp.rename(s.tmp, s.finalPath);
+      await fsyncDirAsync(s.dir);
+    } catch (err) {
+      this._abortStaged(bytes);
+      await fsp.unlink(s.tmp).catch(() => {});
+      throw err;
+    }
+    this._commitStaged(record, usage, s.id, bytes);
+    return s.id;
   }
 
   /** Reads and decrypts one record file. Invalid files are quarantined to `corrupt/`, never deleted. */
@@ -229,6 +392,8 @@ class LiveMessageSpool {
       }
     }
     this.leftoversRecovered = true;
+    this._usage = null;
+    this._dueIndex.clear();
     return out;
   }
 
@@ -241,10 +406,22 @@ class LiveMessageSpool {
     for (const acct of fs.readdirSync(this.dir, { withFileTypes: true })) {
       if (!acct.isDirectory() || !UUID_RE.test(acct.name)) continue;
       const files = fs.readdirSync(path.join(this.dir, acct.name)).filter((f) => f.endsWith(SPOOL_EXT)).sort();
+      const idx = this._indexFor(acct.name);
+      const present = new Set(files);
+      for (const known of [...idx.keys()]) {
+        if (!present.has(known)) idx.delete(known);
+      }
       for (const file of files) {
+        const known = idx.get(file);
+        if (known !== undefined && known > now) continue; // not due: no decrypt
         const rec = this._read(acct.name, file);
-        if (!rec) continue;
-        if ((rec.nextAttemptAt || 0) > now) continue;
+        if (!rec) {
+          idx.delete(file);
+          continue;
+        }
+        const nextAt = rec.nextAttemptAt || 0;
+        idx.set(file, nextAt);
+        if (nextAt > now) continue;
         out.push({ ...rec, _file: file });
         break;
       }
@@ -264,12 +441,16 @@ class LiveMessageSpool {
 
   /** Remove a record only after a successful database commit (or explicit rejection). */
   remove(salespersonId, id) {
+    const file = path.join(this._accountDir(salespersonId), `${id}${SPOOL_EXT}`);
+    const size = safeSize(file);
     try {
-      fs.unlinkSync(path.join(this._accountDir(salespersonId), `${id}${SPOOL_EXT}`));
+      fs.unlinkSync(file);
       fsyncDir(this._accountDir(salespersonId));
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
+    if (this._usage) this._usage.pending = Math.max(0, this._usage.pending - size);
+    this._indexFor(salespersonId).delete(`${id}${SPOOL_EXT}`);
   }
 
   /** Records a failed replay attempt with bounded exponential backoff (atomic rewrite). */
@@ -280,9 +461,14 @@ class LiveMessageSpool {
     delete next._file;
     const dir = this._accountDir(record.salespersonId);
     const tmp = path.join(dir, `${record.id}${TMP_EXT}`);
-    writeDurable(tmp, sessionCrypto.encrypt(Buffer.from(JSON.stringify(next), 'utf8'), spoolKey()));
-    fs.renameSync(tmp, path.join(dir, `${record.id}${SPOOL_EXT}`));
+    const finalPath = path.join(dir, `${record.id}${SPOOL_EXT}`);
+    const payload = sessionCrypto.encrypt(Buffer.from(JSON.stringify(next), 'utf8'), spoolKey());
+    const oldSize = safeSize(finalPath);
+    writeDurable(tmp, payload);
+    fs.renameSync(tmp, finalPath);
     fsyncDir(dir);
+    if (this._usage) this._usage.pending = Math.max(0, this._usage.pending + payload.length - oldSize);
+    this._indexFor(record.salespersonId).set(`${record.id}${SPOOL_EXT}`, next.nextAttemptAt);
     return attempts;
   }
 
@@ -291,12 +477,19 @@ class LiveMessageSpool {
     const from = path.join(this._accountDir(salespersonId), file);
     const to = path.join(this.dir, bucket, salespersonId);
     fs.mkdirSync(to, { recursive: true });
+    const size = safeSize(from);
     try {
       fs.renameSync(from, path.join(to, `${Date.now()}-${file}`));
       fsyncDir(to);
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
+    // Physical bytes move from the pending bucket to quarantine (quarantine never blocks staging)
+    if (this._usage && size) {
+      this._usage.pending = Math.max(0, this._usage.pending - size);
+      this._usage.quarantine += size;
+    }
+    this._indexFor(salespersonId).delete(file);
     return reason;
   }
 }

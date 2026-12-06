@@ -639,7 +639,11 @@ class HistorySyncJobModel {
    * and purge ancient completed audit rows older than retentionHours. Never deletes active/retrying jobs
    * and never touches committed conversations/messages.
    */
-  static async pruneCompletedRetention({ retentionHours = null } = {}) {
+  static async pruneCompletedRetention({ retentionHours = null, confirmDestructive = false } = {}) {
+    // Destructive retention is disabled by default. Deletion runs only when the caller explicitly confirms it.
+    if (confirmDestructive !== true) {
+      return { skipped: true, reason: 'destructive_retention_disabled', payloadsCleared: 0, auditRowsPurged: 0 };
+    }
     const hours = retentionHours ?? getDurableLimits().retentionHours;
     const prunedPayloads = await db.query(
       `UPDATE history_sync_jobs

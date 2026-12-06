@@ -144,7 +144,9 @@ async function run() {
       assert('T5 mismatched record is quarantined, not deleted', files(path.join(dir, 'corrupt', ACCT)).length === 1);
     }
 
-    // T6: quarantined and temporary files count toward the storage limit
+    // T6 (Phase 14 checkpoint D, supersedes the earlier D-24 policy): quarantine counts in PHYSICAL accounting and
+    // therefore against the cap. Quarantine is never deleted automatically, so a full quarantine refuses staging
+    // explicitly (SPOOL_FULL) rather than exceeding the disk budget. Temporary files also count.
     {
       const dir = freshDir();
       const spool = new LiveMessageSpool({ dir, enabled: true, maxBytes: 4096, requireVolume: false });
@@ -156,9 +158,21 @@ async function run() {
       } catch (err) {
         code = err.code;
       }
-      assert('T6 quarantined files consume the spool limit', code === 'SPOOL_FULL', `code=${code}`);
-      fs.writeFileSync(path.join(dir, 'leftover.tmp'), Buffer.alloc(10));
-      assert('T6 accounting includes top-level temp files', spool._bytesUsed() >= 4010);
+      assert('T6 quarantined bytes consume the physical cap: staging refuses explicitly (SPOOL_FULL)', code === 'SPOOL_FULL', `code=${code}`);
+      assert('T6 quarantine bytes reported separately and included in physical bytes',
+        spool.usage().quarantineBytes >= 4000 && spool.usage().physicalBytes >= 4000);
+      const dir2 = freshDir();
+      const spool2 = new LiveMessageSpool({ dir: dir2, enabled: true, maxBytes: 4096, requireVolume: false });
+      fs.mkdirSync(dir2, { recursive: true });
+      fs.writeFileSync(path.join(dir2, 'leftover.tmp'), Buffer.alloc(4000));
+      let code2 = null;
+      try {
+        spool2.stage({ salespersonId: ACCT, accountEpoch: 1, pairedJid: null, rawMsg: rawMsg('T6b') });
+      } catch (err) {
+        code2 = err.code;
+      }
+      assert('T6 top-level temp files count toward the pending limit', code2 === 'SPOOL_FULL', `code=${code2}`);
+      assert('T6 accounting includes top-level temp files', spool2._bytesUsed() >= 4000);
     }
 
     // T7: Railway volume checks (realpath) when RAILWAY_ENVIRONMENT is set

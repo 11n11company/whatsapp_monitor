@@ -11,14 +11,14 @@ class MediaModel {
    * @param {string} [data.checksum]
    * @returns {Promise<Object>}
    */
-  static async create({ fileName, filePath, mimeType, fileSizeBytes = 0, checksum = null }) {
+  static async create({ fileName, filePath, mimeType, fileSizeBytes = 0, checksum = null }, client = null) {
     const queryText = `
       INSERT INTO media_attachments (file_name, file_path, mime_type, file_size_bytes, checksum)
       VALUES ($1, $2, $3, $4, $5)
       RETURNING id, file_name, file_path, mime_type, file_size_bytes, checksum, created_at;
     `;
 
-    const result = await db.query(queryText, [fileName, filePath, mimeType, fileSizeBytes, checksum]);
+    const result = await db.query(queryText, [fileName, filePath, mimeType, fileSizeBytes, checksum], client);
     return result.rows[0];
   }
 

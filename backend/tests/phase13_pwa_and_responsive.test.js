@@ -154,8 +154,9 @@ if (fs.existsSync(convPagePath)) {
 
   assert('Implements mobileView state for switching list/chat', code.includes('mobileView'));
   assert('Provides Back button to return to conversation list on mobile', code.includes('setMobileView(\'list\')'));
-  assert('Hides conversation list on mobile when chat is active', code.includes("mobileView === 'list' ? 'flex flex-1' : 'hidden lg:flex'"));
-  assert('Hides chat on mobile when in conversation list view', code.includes("mobileView === 'chat' ? 'flex' : 'hidden lg:flex'"));
+  // Mobile panels slide (translate + invisible) when inactive; lg: overrides keep both visible on desktop.
+  assert('Hides conversation list on mobile when chat is active', code.includes("mobileView === 'list' ? 'translate-x-0 visible' : '-translate-x-full invisible'") && code.includes('lg:translate-x-0 lg:visible'));
+  assert('Hides chat on mobile when in conversation list view', code.includes("mobileView === 'chat' ? 'translate-x-0 visible' : 'translate-x-full invisible'") && code.includes('lg:translate-x-0 lg:visible lg:flex'));
   assert('Provides separate customer details drawer/modal on mobile', code.includes('mobileDetailsOpen') && code.includes('setMobileDetailsOpen(true)'));
   assert('Preserves 3-column desktop layout with lg:flex', code.includes('lg:flex-row') && code.includes('hidden lg:flex'));
   assert('Maintains touch-friendly targets of at least 44px', code.includes('min-h-[44px]'));

@@ -43,7 +43,8 @@ function sanitizeDisplayName(rawName, phoneNumber = null, whatsappId = '') {
  * SQL predicate: may an incoming name from `srcExpr` replace the stored display name?
  * - a placeholder (empty, phone, JID) is always replaceable
  * - a saved contact name is always replaceable (legitimate contact renames)
- * - a profile name replaces only a stored profile name (legacy/NULL source counts as saved-contact level)
+ * - a profile name NEVER replaces a stored name (approved policy: meaningful existing profile names are preserved;
+ *   PUSH_NAME and ordinary incoming messages only fill a missing or placeholder name)
  */
 function nameReplaceableSql(table, srcExpr) {
   return `(
@@ -52,7 +53,6 @@ function nameReplaceableSql(table, srcExpr) {
     OR ${table}.display_name = ${table}.phone_number
     OR ${table}.display_name LIKE '%@%'
     OR ${srcExpr} = 'contact'
-    OR (${srcExpr} = 'profile' AND ${table}.display_name_source = 'profile')
   )`;
 }
 
@@ -168,9 +168,14 @@ class CustomerModel {
   static async acquireIdentityLocks(client, salespersonId, keys = []) {
     if (!client) throw new Error('acquireIdentityLocks requires a transaction client');
     const unique = [...new Set(keys.filter(Boolean))].sort();
-    for (const key of unique) {
-      await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));', [`${salespersonId}|${key}`], client);
-    }
+    if (unique.length === 0) return 0;
+    // One round trip. Keys are sorted and the subquery's ORDER BY fixes the lock acquisition order.
+    await db.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended(k.v, 0))
+         FROM (SELECT v FROM unnest($1::text[]) WITH ORDINALITY AS u(v, ord) ORDER BY ord) k;`,
+      [unique.map((key) => `${salespersonId}|${key}`)],
+      client
+    );
     return unique.length;
   }
 
@@ -553,6 +558,19 @@ class CustomerModel {
    * Ranked name update for an existing row: placeholders are always replaced, saved contact names
    * replace, and profile names replace only profile names. Never downgrades a saved name.
    */
+  /** Same sanitizing rules as applyDisplayName, without a query. Null when there is no usable name. */
+  static prepareDisplayNameUpdate(displayName, source, phoneNumber = null) {
+    const cleanName = sanitizeDisplayName(displayName, phoneNumber);
+    if (!cleanName) return null;
+    return { name: cleanName.slice(0, 255), source: normalizeNameSource(source) };
+  }
+
+  /** Name and source as CustomerModel.upsert stores them for an individual contact (no query). */
+  static directNameInput(displayName, source, phoneNumber = null, whatsappId = '') {
+    const clean = sanitizeDisplayName(displayName, phoneNumber || null, whatsappId);
+    return { name: clean || null, source: clean ? normalizeNameSource(source) : null };
+  }
+
   static async applyDisplayName(salespersonId, customerId, displayName, source, phoneNumber = null, client = null) {
     const cleanName = sanitizeDisplayName(displayName, phoneNumber);
     if (!cleanName) return null;
@@ -824,5 +842,7 @@ class CustomerModel {
     return parseInt(result.rows[0]?.total || '0', 10);
   }
 }
+
+CustomerModel.nameReplaceableSql = nameReplaceableSql;
 
 module.exports = CustomerModel;

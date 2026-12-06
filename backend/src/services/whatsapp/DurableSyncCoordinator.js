@@ -227,10 +227,12 @@ class DurableSyncCoordinator {
   }
 
   _ensureRetentionTimer() {
+    // Destructive retention is off unless the operator opts in explicitly (see docs/PHASE_14_OPERATIONS.md section 8).
+    if (process.env.WA_DESTRUCTIVE_RETENTION_ENABLED !== 'true') return;
     if (this.retentionTimer || this.shuttingDown) return;
     this.retentionTimer = setInterval(() => {
       if (this.shuttingDown || !db.getStatus().connected) return;
-      HistorySyncJobModel.pruneCompletedRetention().catch(() => {});
+      HistorySyncJobModel.pruneCompletedRetention({ confirmDestructive: true }).catch(() => {});
     }, 60 * 60 * 1000);
     if (typeof this.retentionTimer.unref === 'function') {
       this.retentionTimer.unref();
@@ -446,7 +448,7 @@ class DurableSyncCoordinator {
         }
 
         if (!finalizedInTx) {
-          await db.withTransaction(async (txClient) => {
+          await db.withBackgroundTransaction(async (txClient) => {
             await HistorySyncJobModel.assertActiveLeaseFence(
               job.id,
               this.instanceId,

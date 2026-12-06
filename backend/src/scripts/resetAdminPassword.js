@@ -15,7 +15,8 @@ const config = require('../config/env');
 async function resetAdminPassword() {
   const args = process.argv.slice(2);
   const targetUsername = args[0] || config.adminSeed.username || 'admin';
-  const targetPassword = args[1] || config.adminSeed.password || 'Admin@WhatsApp2025!';
+  // No built-in password fallback: supply it as an argument or via ADMIN_PASSWORD
+  const targetPassword = args[1] || config.adminSeed.password;
 
   if (!targetPassword || targetPassword.length < 8) {
     console.error('[Error] Admin password must be at least 8 characters long.');

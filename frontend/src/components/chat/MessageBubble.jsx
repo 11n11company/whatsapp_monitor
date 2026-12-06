@@ -1,4 +1,22 @@
 import React, { useState, useEffect, useRef } from 'react';
+
+// Media IDs that recently failed to load (ticket error, 404 or image error). Bubbles that remount, for example
+// when scrolling back, read this instead of requesting a new ticket and hitting the same 404 again.
+const MEDIA_FAILURE_TTL_MS = 60 * 1000;
+const mediaFailures = new Map(); // mediaId -> expiresAt
+const hasRecentMediaFailure = (mediaId) => {
+  const expiresAt = mediaFailures.get(mediaId);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    mediaFailures.delete(mediaId);
+    return false;
+  }
+  return true;
+};
+const recordMediaFailure = (mediaId) => {
+  if (!mediaId) return;
+  mediaFailures.set(mediaId, Date.now() + MEDIA_FAILURE_TTL_MS);
+};
 import {
   CheckCheck,
   FileText,
@@ -23,9 +41,13 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
   const type = (message.message_type || 'text').toLowerCase();
   const hasMedia = Boolean(message.media_id);
   const needsInlineMedia = hasMedia && ['image', 'video', 'audio'].includes(type);
+  // Server-derived state (media_state): available | pending | failed | unavailable. Live SSE updates use media_status.
+  const mediaState = message.media_state || null;
   const isMediaPending =
-    Boolean(message.media_file_path?.startsWith('pending_')) && message.media_status !== 'ready';
-  const isMediaFailed = message.media_status === 'failed';
+    (mediaState === 'pending' || Boolean(message.media_file_path?.startsWith('pending_'))) &&
+    message.media_status !== 'ready';
+  const isMediaFailed =
+    message.media_status === 'failed' || mediaState === 'failed' || mediaState === 'unavailable';
 
   const containerRef = useRef(null);
   const [isVisible, setIsVisible] = useState(!needsInlineMedia);
@@ -66,6 +88,13 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
       return;
     }
 
+    // Known-unavailable or recently failed media: do not request a ticket again.
+    if (hasRecentMediaFailure(message.media_id)) {
+      setMediaUrl(null);
+      setMediaError(true);
+      return;
+    }
+
     let isSubscribed = true;
     setMediaError(false);
 
@@ -75,10 +104,12 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
         if (isSubscribed && res?.ticket) {
           setMediaUrl(mediaAPI.getUrl(message.media_id, res.ticket));
         } else if (isSubscribed) {
+          recordMediaFailure(message.media_id);
           setMediaError(true);
         }
       })
       .catch(() => {
+        recordMediaFailure(message.media_id);
         if (isSubscribed) {
           setMediaError(true);
         }
@@ -88,6 +119,12 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
       isSubscribed = false;
     };
   }, [needsInlineMedia, message.media_id, message.media_status, isVisible, isMediaPending, isMediaFailed]);
+
+  // An image/video/audio element that fails to load is recorded so remounts do not repeat the 404.
+  const handleMediaElementError = () => {
+    recordMediaFailure(message.media_id);
+    setMediaError(true);
+  };
 
   // Formatted time (e.g. 2:15 PM)
   const formattedTime = message.message_timestamp
@@ -148,7 +185,7 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
                     alt="WhatsApp Image Attachment"
                     loading="lazy"
                     className="w-full h-auto object-cover group-hover:scale-102 transition-transform duration-200"
-                    onError={() => setMediaError(true)}
+                    onError={handleMediaElementError}
                   />
                 ) : (
                   <div className="flex flex-col items-center justify-center p-6 text-gray-400 gap-1">
@@ -178,7 +215,7 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
                 src={mediaUrl}
                 controls
                 className="w-full max-h-56 rounded-lg bg-black object-contain shadow-xs"
-                onError={() => setMediaError(true)}
+                onError={handleMediaElementError}
               />
             ) : (
               <div className="p-3 bg-black/5 rounded-lg flex items-center gap-2 text-gray-600 text-[11px]">
@@ -200,7 +237,7 @@ function MessageBubble({ message, repName, customerName, isGroup = false, onOpen
                   <Music className="w-3.5 h-3.5 text-[#075E54]" />
                   <span>Voice / Audio Note</span>
                 </div>
-                <audio src={mediaUrl} controls className="w-full h-8" onError={() => setMediaError(true)} />
+                <audio src={mediaUrl} controls className="w-full h-8" onError={handleMediaElementError} />
               </div>
             ) : (
               <div className="p-2.5 bg-black/5 rounded-lg flex items-center gap-2 text-gray-700">

@@ -28,6 +28,7 @@ const app = require('../src/app');
 const config = require('../src/config/env');
 const db = require('../src/config/db');
 const SalespersonModel = require('../src/models/salespersonModel');
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
 const CustomerModel = require('../src/models/customerModel');
 const ConversationModel = require('../src/models/conversationModel');
 const MessageModel = require('../src/models/messageModel');
@@ -122,9 +123,11 @@ function listenToSSEStream(server, path, targetEventType = 'new_message', timeou
           const lines = buffer.split('\n\n');
           while (lines.length > 1) {
             const rawEvent = lines.shift();
-            if (rawEvent.startsWith('data: ')) {
+            // SSE frames may carry an `id:` line before `data:` (stable event IDs); find the data line.
+            const dataLine = rawEvent.split('\n').find((l) => l.startsWith('data: '));
+            if (dataLine) {
               try {
-                const parsed = JSON.parse(rawEvent.replace(/^data:\s*/, ''));
+                const parsed = JSON.parse(dataLine.replace(/^data:\s*/, ''));
                 events.push(parsed);
                 if (parsed.type === targetEventType) {
                   setTimeout(cleanupAndResolve, 100);
@@ -199,6 +202,8 @@ async function runPhase7Tests() {
         email: `agent${i}_${uniqueBatch}@company.test`,
         connection_status: 'Connected',
       });
+      // Authorized fixture: this worker holds the account lease (normal acquisition path, released in cleanup)
+      await acquireFixtureLease(rep.id);
       reps.push(rep);
     }
     assert('Successfully created 5 independent salespersons in PostgreSQL', reps.length === 5);
@@ -266,7 +271,9 @@ async function runPhase7Tests() {
     );
     assert('SSE endpoint connects with HTTP 200', sseStream.status === 200);
     assert('SSE includes Content-Type text/event-stream', sseStream.headers['content-type'].includes('text/event-stream'));
-    assert('SSE instructs EventSource with retry: 3000 for auto-reconnect', sseStream.rawBuffer.includes('retry: 3000'));
+    // Reconnect hint is jittered between 3000 and 8000 ms (reconnect-storm prevention)
+    const retryMatch = /retry: ([0-9]+)/.exec(sseStream.rawBuffer);
+    assert('SSE instructs EventSource with a jittered 3-8 s retry for auto-reconnect', Boolean(retryMatch) && Number(retryMatch[1]) >= 3000 && Number(retryMatch[1]) <= 8000);
     assert('Initial connection emits { type: "connected" }', sseStream.events.some((e) => e.type === 'connected'));
 
     // 3. Verify clean disconnect does not leak listeners on event bus
@@ -556,6 +563,7 @@ async function runPhase7Tests() {
     console.error('Phase 7 Test execution error:', err);
     failed++;
   } finally {
+    await releaseFixtureLeases();
     server.close();
   }
 

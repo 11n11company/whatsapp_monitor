@@ -12,6 +12,9 @@ const MessageHandler = require('../src/services/whatsapp/MessageHandler');
 const ConversationModel = require('../src/models/conversationModel');
 const CustomerModel = require('../src/models/customerModel');
 const MessageModel = require('../src/models/messageModel');
+// This test validates the transactional path's conversation metadata against model stubs. The one-round-trip
+// function (migration 011) is covered by phase14_persist_function; disable it here so the stubs are exercised.
+MessageHandler._directFunctionAvailable = false;
 
 const SP = '11111111-1111-4111-8111-111111111111';
 const CUSTOMER_ID = '33333333-3333-4333-8333-333333333333';
@@ -35,6 +38,18 @@ ConversationModel.updateLastMessage = async (id, { lastMessageAt, lastMessagePre
   row.last_message_at = lastMessageAt;
   row.last_message_preview = lastMessagePreview;
   return copy(row);
+};
+// Production path: one atomic statement returns the conversation (monotonic preview) and the message
+MessageModel.insertWithConversation = async (client, data) => {
+  const newer = !row.last_message_at || new Date(row.last_message_at) <= new Date(data.messageTimestamp);
+  if (newer) {
+    row.last_message_at = data.messageTimestamp;
+    row.last_message_preview = data.preview;
+  }
+  return {
+    conversation: copy(row),
+    message: { id: `msg-${data.whatsappMessageId}`, conversation_id: CONV_ID, whatsapp_message_id: data.whatsappMessageId, direction: data.direction, message_text: data.messageText, message_timestamp: data.messageTimestamp },
+  };
 };
 MessageModel.create = async (data) => ({
   id: `msg-${data.whatsappMessageId}`,

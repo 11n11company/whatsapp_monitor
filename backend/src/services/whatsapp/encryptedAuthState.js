@@ -5,6 +5,9 @@ const { initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
 const sessionCrypto = require('./sessionCrypto');
 const WhatsAppAuthModel = require('../../models/whatsappAuthModel');
 const perfLogger = require('../../utils/perfLogger');
+
+// Bounded parallelism for per-key disk mirror writes (each key is a separate file)
+const KEY_DISK_CONCURRENCY = 8;
 const {
   atomicWriteEncryptedFile,
   getCoordinator,
@@ -32,6 +35,20 @@ function compareRevisionOrder(aEpoch, aRev, bEpoch, bRev) {
   const rb = Number(bRev || 0);
   if (ra !== rb) return ra > rb ? 1 : -1;
   return 0;
+}
+
+/** Runs fn over items with at most `limit` in flight. Results keep input order; the first error rejects. */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function encryptTimed(plaintext, encKey, coordinator) {
@@ -349,6 +366,8 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
       return { upserted: 0, deleted: 0, skippedDuplicates: true };
     }
 
+    coordinator.metrics.keySetMutations += upserts.length + deletes.length;
+    const tDb0 = Date.now();
     // Apply all DB mutations FIRST in ONE transactional round trip (`UNNEST` + `ANY` delete)
     // so DB revision/epoch fencing fails closed before local cache or disk mutates.
     if (salespersonId) {
@@ -361,10 +380,14 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
       });
       coordinator.metrics.dbWrites += 1;
     }
+    coordinator.metrics.keySetDbMs += Date.now() - tDb0;
 
-    // Apply local disk mutations atomically after durable commit
+    // Apply local disk mirror after the durable commit. Each key is its own file, so writes run with
+    // bounded concurrency (KEY_DISK_CONCURRENCY) instead of one await per key. Disk failures are tolerated
+    // only when the DB is authoritative (salespersonId set), exactly as before.
+    const tDisk0 = Date.now();
     if (diskAvailable) {
-      for (const u of upserts) {
+      await mapWithConcurrency(upserts, KEY_DISK_CONCURRENCY, async (u) => {
         try {
           await atomicWriteEncryptedFile(u.filePath, u.encryptedPayload);
           coordinator.metrics.diskWrites++;
@@ -372,19 +395,19 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
           if (!salespersonId) throw err;
           console.warn(`[EncryptedAuthState] Disk key write notice for ${u.keyName}:`, err.message);
         }
-      }
-      for (const d of deletes) {
+      });
+      await mapWithConcurrency(deletes, KEY_DISK_CONCURRENCY, async (d) => {
         try {
-          if (fs.existsSync(d.filePath)) {
-            await fs.promises.unlink(d.filePath);
-          }
+          await fs.promises.unlink(d.filePath);
         } catch (err) {
+          if (err.code === 'ENOENT') return;
           if (!salespersonId) throw err;
         }
-      }
+      });
     } else if (!salespersonId) {
       throw new Error('Local disk unavailable for Signal key persistence.');
     }
+    coordinator.metrics.keySetDiskMs += Date.now() - tDisk0;
 
     // Commit cache & durable digests ONLY after storage succeeded
     for (const item of touchedCache) {

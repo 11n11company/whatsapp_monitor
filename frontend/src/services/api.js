@@ -231,11 +231,12 @@ export const whatsappAPI = {
     const res = await api.post('/whatsapp/live-stream/ticket');
     return res.data;
   },
-  getLiveStreamUrl: (ticket = null) => {
-    if (ticket) {
-      return `${SSE_BASE_URL}/whatsapp/live-stream?ticket=${encodeURIComponent(ticket)}`;
-    }
-    return `${SSE_BASE_URL}/whatsapp/live-stream`;
+  // lastEventId is passed as a query parameter because EventSource cannot set request headers on reconnect.
+  getLiveStreamUrl: (ticket = null, lastEventId = null) => {
+    const params = [];
+    if (ticket) params.push(`ticket=${encodeURIComponent(ticket)}`);
+    if (lastEventId) params.push(`lastEventId=${encodeURIComponent(lastEventId)}`);
+    return `${SSE_BASE_URL}/whatsapp/live-stream${params.length ? `?${params.join('&')}` : ''}`;
   },
 };
 

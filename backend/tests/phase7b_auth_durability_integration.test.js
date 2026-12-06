@@ -187,6 +187,10 @@ async function runTests() {
     assert('10. Account reset bumps account_epoch atomically', bumped.accountEpoch >= 2);
     loadedSkew.coordinator.advanceAccountEpoch(bumped.accountEpoch);
 
+    // Fixture fix: the authorized post-reset writer must hold a live lease (Phase 11I ownership fence).
+    const epochLease = await WhatsAppSessionModel.acquireSessionLease(repA.id, 'worker-epoch-2', 60000);
+    assert('10b. Authorized post-reset writer acquires a live lease before writing', epochLease.acquired === true);
+
     const newEpochCreds = { ...loadedSkew.state.creds, me: { id: '17779990000@s.whatsapp.net' }, accountSyncCounter: 1 };
     const newEpochBuf = sessionCrypto.encrypt(JSON.stringify(newEpochCreds, BufferJSON.replacer));
     await WhatsAppAuthModel.upsertEncryptedKeyWithRevision(repA.id, 'creds', newEpochBuf, {
@@ -208,6 +212,34 @@ async function runTests() {
     }
     assert('11. Stale account_epoch write with high revision rejected by newer account_epoch', zombieEpochRejected);
 
+    // Negative ownership checks: a write with no lease, or while another instance holds a live lease, must be rejected and leave the row unchanged.
+    const beforeNeg = await WhatsAppAuthModel.getEncryptedKeyWithMeta(repA.id, 'creds');
+    const negWrite = async (writerId) => {
+      try {
+        await WhatsAppAuthModel.upsertEncryptedKeyWithRevision(repA.id, 'creds', stalePayload, {
+          accountEpoch: bumped.accountEpoch,
+          revision: 100000,
+          writerId,
+        });
+        return null;
+      } catch (e) {
+        return e.code;
+      }
+    };
+    // Lapsed lease (no live owner): writer must be refused as unverified
+    await db.query(`UPDATE whatsapp_sessions SET owner_lease_expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE salesperson_id = $1;`, [repA.id]);
+    const noLeaseCode = await negWrite('worker-epoch-2');
+    assert('11b. Writer with lapsed lease rejected (AUTH_OWNERSHIP_UNVERIFIED)', noLeaseCode === 'AUTH_OWNERSHIP_UNVERIFIED');
+    // Another instance holds a live lease: writer must be refused as stale
+    await db.query(`UPDATE whatsapp_sessions SET owner_instance_id = 'worker-foreign-live', owner_lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '60 seconds' WHERE salesperson_id = $1;`, [repA.id]);
+    const foreignCode = await negWrite('worker-epoch-2');
+    assert('11c. Writer rejected while another instance holds a live lease (STALE_AUTH_WRITE)', foreignCode === 'STALE_AUTH_WRITE');
+    const afterNeg = await WhatsAppAuthModel.getEncryptedKeyWithMeta(repA.id, 'creds');
+    assert('11d. Rejected ownership attempts leave the stored creds revision unchanged', afterNeg.revision === beforeNeg.revision);
+    // Restore: expire the foreign lease, then re-acquire for the authorized writer
+    await db.query(`UPDATE whatsapp_sessions SET owner_lease_expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE salesperson_id = $1;`, [repA.id]);
+    await WhatsAppSessionModel.acquireSessionLease(repA.id, 'worker-epoch-2', 60000);
+
     // 7. Corrupted local disk heals cleanly from DB
     fs.writeFileSync(path.join(dirA, 'creds.enc'), Buffer.from('corrupt_payload_123'));
     fs.writeFileSync(path.join(dirA, 'creds.meta.enc'), Buffer.from('corrupt_meta_123'));
@@ -216,6 +248,8 @@ async function runTests() {
     assert('12. Corrupted disk creds.enc & meta self-heal from authoritative PostgreSQL epoch/revision', healed.state.creds.me?.id === '17779990000@s.whatsapp.net');
 
     // 8. Worker ownership lease fencing across competing instances
+    // Release the post-reset writer lease from check 10b so this check starts with no live owner
+    await WhatsAppSessionModel.releaseSessionLease(repA.id, 'worker-epoch-2');
     const leaseA = await WhatsAppSessionModel.acquireSessionLease(repA.id, 'replica-instance-A', 30000);
     const leaseB = await WhatsAppSessionModel.acquireSessionLease(repA.id, 'replica-instance-B', 30000);
     await WhatsAppSessionModel.releaseSessionLease(repA.id, 'replica-instance-A');

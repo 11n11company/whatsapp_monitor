@@ -226,7 +226,8 @@ async function runMobile(browser, browserName, cfg) {
     check(`${label} live stream connects`, await waitForSSE(page));
 
     const back = await backBtn(page).boundingBox();
-    check(`${label} back arrow is at least 44x44 and inside the viewport`, back && back.width >= 44 && back.height >= 44 && inViewport(back, vw, vh), JSON.stringify(back));
+    // CSS sets min-w/min-h 44px. WebKit reports 43.99999px from layout-unit rounding, so allow 0.5px.
+    check(`${label} back arrow is at least 44x44 and inside the viewport`, back && back.width >= 43.5 && back.height >= 43.5 && inViewport(back, vw, vh), JSON.stringify(back));
     check(`${label} back arrow is clickable`, await isHittable(page, 'Back to conversation list'));
     const hdr = await chatHeader(page).boundingBox();
     check(`${label} chat header sits below the status bar inset`, hdr && hdr.y >= insets.top - 1 && hdr.y < insets.top + 4, JSON.stringify(hdr));

@@ -115,9 +115,11 @@ function listenToSSE(server, path, timeoutMs = 3000) {
           const lines = buffer.split('\n\n');
           while (lines.length > 1) {
             const rawEvent = lines.shift();
-            if (rawEvent.startsWith('data: ')) {
+            // SSE frames may carry an `id:` line before `data:` (stable event IDs); find the data line.
+            const dataLine = rawEvent.split('\n').find((l) => l.startsWith('data: '));
+            if (dataLine) {
               try {
-                const parsed = JSON.parse(rawEvent.replace(/^data:\s*/, ''));
+                const parsed = JSON.parse(dataLine.replace(/^data:\s*/, ''));
                 events.push(parsed);
                 if (parsed.type === 'new_message') {
                   setTimeout(cleanupAndResolve, 150);

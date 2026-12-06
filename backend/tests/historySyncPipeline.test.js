@@ -13,6 +13,7 @@
 
 const crypto = require('crypto');
 const db = require('../src/config/db');
+const { acquireFixtureLease, releaseFixtureLeases } = require('./helpers/workerLease');
 const { assertSafeTestDatabase } = require('./helpers/testDbGuard');
 assertSafeTestDatabase();
 // This file tests the 72h window and persistence pipeline. The first-connection customer cap is covered by
@@ -67,6 +68,8 @@ async function runTests() {
       provider: 'baileys',
       isDemo: false,
     });
+    // Authorized fixture: this worker holds the account lease (normal acquisition path, released in cleanup)
+    await acquireFixtureLease(testSalespersonId);
 
     // ========================================================================
     // PART 1: Timestamp Conversion Verification
@@ -284,6 +287,7 @@ async function runTests() {
   } finally {
     // Clean up test data
     try {
+      await releaseFixtureLeases();
       await db.query(`DELETE FROM messages WHERE salesperson_id = $1;`, [testSalespersonId]);
       await db.query(`DELETE FROM conversations WHERE salesperson_id = $1;`, [testSalespersonId]);
       await db.query(`DELETE FROM customers WHERE salesperson_id = $1;`, [testSalespersonId]);
