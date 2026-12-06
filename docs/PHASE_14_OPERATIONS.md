@@ -48,16 +48,40 @@ Test: `backend/tests/phase14_auth_keys_durability.test.js` (16 checks on the app
 
 ## 6. TLS and DATABASE_URL (production prerequisites)
 
-- Production connections to PostgreSQL are verified only when one of these is set:
-  - `DB_SSL_CA_FILE` (path to the CA bundle), or
-  - `DB_SSL_CA` (PEM content), or
-  - `DB_SSL_REJECT_UNAUTHORIZED=true` (system trust store).
-- Without these, the connection is unverified and a warning is logged. This is a deployment prerequisite for production.
-- `DATABASE_URL` is accepted. In production the password must come from the URL or from `DB_PASSWORD`. Secret validation fails closed on missing, default or short secrets.
-- Safe operator verification (read-only, no credentials sent to the application):
-  - PostgreSQL negotiates TLS with `SSLRequest`. With the CA bundle, run `openssl s_client -starttls postgres -connect <host>:5432 -CAfile <ca.pem> -verify_return_error`. It must end with `Verify return code: 0 (ok)`.
-  - Start the backend against the target database with `DB_SSL_REJECT_UNAUTHORIZED=true` (or `DB_SSL_CA_FILE`) and confirm the startup log reports a verified connection, not an unverified one.
-  - Not verified here: no production host was contacted in this phase. Production TLS status is unknown until the steps above are run by the operator.
+Production startup (`assertProductionConfig()`, before the HTTP listener, migrations and session recovery) refuses to boot unless PostgreSQL TLS is verified. Refused cases: plaintext (no TLS), `sslmode=disable`, `DB_SSL_REJECT_UNAUTHORIZED=false`, and any unverified TLS. Error text names the variable, never a URL, password or host.
+
+Verified TLS is selected by exactly one of these (no fallback):
+- `DB_SSL_CA_FILE`: path to a PEM CA bundle inside the container. An unreadable file stops boot.
+- `DB_SSL_CA`: PEM text. Literal `\n` sequences are converted to newlines, which is the usual way to paste a PEM into Railway.
+- `DB_SSL_REJECT_UNAUTHORIZED=true`: system trust store only. Use this only if the openssl check in item 1 passes without a CA file.
+- `DATABASE_URL` with `sslmode=verify-full` or `sslmode=verify-ca`: verified against the system trust store, unless a CA setting above is given.
+
+Not verified (allowed in development and test only): `DB_SSL=true`, `sslmode=require`, or a `supabase`/`pooler` host with no verification setting.
+
+Conflicts fail at startup, so an explicit setting can never be weakened silently:
+- `sslmode=disable` together with `DB_SSL=true` or any CA/verify setting.
+- `DB_SSL_REJECT_UNAUTHORIZED=false` together with a CA setting or `sslmode=verify-*`.
+
+Only the resolved setting reaches pg. Every `ssl*` query parameter is stripped from the URL before the pool is built, so a URL cannot override it. Hostname verification stays on (no `checkServerIdentity` override).
+
+### Railway configuration (exact)
+Set these on the backend service. Do not deploy until all items are complete.
+1. `NODE_ENV=production`
+2. `DATABASE_URL` for the session pooler on port 5432 (not 6543 for this check), with `sslmode=verify-full`. Keep the password only in the URL or in `DB_PASSWORD`. Do not put it in logs.
+3. One verification setting:
+   - Preferred: `DB_SSL_CA` set to the pooler's CA PEM text. Use `\n` for line breaks.
+   - Or `DB_SSL_REJECT_UNAUTHORIZED=true`, only if the system-store check in item 4 passes.
+4. Before setting anything, run from the operator's machine (no production credentials are sent):
+   `"Q" | openssl s_client -starttls postgres -connect <pooler-host>:5432 -servername <pooler-host> -CAfile <ca.pem> -verify_return_error -brief`
+   It must end with `Verify return code: 0 (ok)`. If it passes without `-CAfile`, the trust-store option is also valid.
+5. Do not set `DB_SSL_REJECT_UNAUTHORIZED=false` or `DB_SSL=false`.
+6. Confirm the other production secrets (`JWT_SECRET`, `SESSION_ENCRYPTION_KEY`, `ADMIN_PASSWORD`, `DB_PASSWORD` or URL password) pass the existing validator.
+7. Start the service and check the log. The line `[DB TLS]` must not appear, and startup must not print `Refusing to start in production`.
+
+### Verification steps (operator)
+- Run the openssl check above. This sends no application credentials.
+- After the first boot, confirm the startup log has no unverified-TLS warning and `/api/health` reports connected.
+- Not verified in this phase: no production host was contacted. Production TLS status is unknown until the steps above are run by the operator.
 
 ## 7. SSE stream scope and reconnect
 

@@ -56,7 +56,7 @@ const poolConfig = {
 
 // Fallback to connectionString if provided and host wasn't parsed
 if (config.db.url && (!poolConfig.host || poolConfig.host === 'localhost')) {
-  poolConfig.connectionString = config.db.url;
+  poolConfig.connectionString = config.db.urlWithoutSslParams;
 }
 
 pool = new Pool(poolConfig);

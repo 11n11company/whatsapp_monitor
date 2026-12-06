@@ -10,7 +10,7 @@ async function cleanTestData() {
 
   const pool = new Pool(
     config.db.url
-      ? { connectionString: config.db.url, ssl: config.db.ssl }
+      ? { connectionString: config.db.urlWithoutSslParams, ssl: config.db.ssl }
       : {
           host: config.db.host,
           port: config.db.port,

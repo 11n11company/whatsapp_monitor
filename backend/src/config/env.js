@@ -17,11 +17,25 @@ function parseDatabaseUrl(rawUrl) {
       database: parsed.pathname ? parsed.pathname.replace(/^\//, '') : 'postgres',
       user: parsed.username ? decodeURIComponent(parsed.username) : undefined,
       password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
-      sslRequired:
-        parsed.searchParams.get('sslmode') === 'require' ||
-        rawUrl.includes('supabase') ||
-        rawUrl.includes('pooler'),
+      sslmode: (parsed.searchParams.get('sslmode') || '').toLowerCase() || null,
+      hostTlsHint: rawUrl.includes('supabase') || rawUrl.includes('pooler'),
     };
+  } catch {
+    return null;
+  }
+}
+
+// pg lets connectionString values override an explicit `ssl` option, so a URL sslmode could silently weaken TLS.
+// Every ssl* query parameter is removed before a URL is handed to pg. TLS comes only from resolveDbTls().
+// An unparseable URL returns null, so no URL is passed to pg at all.
+function stripSslParams(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (key.toLowerCase().startsWith('ssl')) parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
@@ -29,36 +43,80 @@ function parseDatabaseUrl(rawUrl) {
 
 const parsedDbUrl = parseDatabaseUrl(process.env.DATABASE_URL);
 
+const TLS_VERIFY_MODES = new Set(['verify-ca', 'verify-full']);
+const TLS_REQUIRE_MODES = new Set(['require', 'verify-ca', 'verify-full']);
+
 /**
- * PostgreSQL TLS (D-20). Verified when a CA is supplied (DB_SSL_CA_FILE or DB_SSL_CA, PEM) or when
- * DB_SSL_REJECT_UNAUTHORIZED=true (system trust store). An unreadable CA file throws: no silent fallback.
- * Without either, the legacy unverified connection is kept for existing deployments and is reported as unverified.
+ * PostgreSQL TLS resolution (D-20, Phase 15B). Pure: it reads only the env object it is given, so it runs without a DB.
+ *
+ * Verified (rejectUnauthorized true, hostname checked by pg):
+ *   DB_SSL_CA_FILE (PEM file), DB_SSL_CA (PEM text, literal \n allowed), DB_SSL_REJECT_UNAUTHORIZED=true (system store),
+ *   DATABASE_URL sslmode=verify-ca or verify-full (system store, unless a CA setting is given).
+ * Unverified (legacy, development and test only): TLS on through DB_SSL=true, sslmode=require, or the supabase/pooler hints.
+ *
+ * Throws with a sanitized message (no URL, password, host or file path) on an unreadable CA file and on contradictory
+ * settings, so an explicit setting can never be weakened silently.
+ * Returns `issues` that production startup must reject: plaintext and unverified TLS.
  */
-function buildDbSsl() {
+function resolveDbTls(env = process.env, isProduction = false) {
+  const url = parseDatabaseUrl(env.DATABASE_URL);
+  const urlMode = url?.sslmode || null;
+  const caFile = env.DB_SSL_CA_FILE || '';
+  const caPem = env.DB_SSL_CA || '';
+  const rejectSetting = (env.DB_SSL_REJECT_UNAUTHORIZED || '').toLowerCase();
+  const hasCa = Boolean(caFile || caPem);
+  const urlVerifies = TLS_VERIFY_MODES.has(urlMode);
+  const explicitVerify = hasCa || rejectSetting === 'true';
+
+  if (urlMode === 'disable' && (explicitVerify || env.DB_SSL === 'true')) {
+    throw new Error('[Config] DATABASE_URL sslmode=disable conflicts with an explicit PostgreSQL TLS setting. Remove one of them.');
+  }
+  if (rejectSetting === 'false' && (hasCa || urlVerifies)) {
+    throw new Error('[Config] DB_SSL_REJECT_UNAUTHORIZED=false conflicts with a CA setting or a verifying DATABASE_URL sslmode. Remove one of them.');
+  }
+
+  const hostHint = Boolean(url?.hostTlsHint) || /supabase|pooler/.test(env.DB_HOST || '');
   const enabled =
-    process.env.DB_SSL === 'true' ||
-    Boolean(parsedDbUrl?.sslRequired) ||
-    Boolean(process.env.DATABASE_URL && (process.env.DATABASE_URL.includes('supabase') || process.env.DATABASE_URL.includes('sslmode=require'))) ||
-    Boolean(process.env.DB_HOST && (process.env.DB_HOST.includes('supabase') || process.env.DB_HOST.includes('pooler')));
-  if (!enabled) return { ssl: false, verified: null };
-  if (process.env.DB_SSL_CA_FILE) {
+    env.DB_SSL === 'true' || explicitVerify || TLS_REQUIRE_MODES.has(urlMode) || (urlMode !== 'disable' && hostHint);
+
+  const issues = [];
+  if (!enabled) {
+    if (isProduction) {
+      issues.push('PostgreSQL TLS is disabled. Production requires verified TLS (docs/PHASE_14_OPERATIONS.md section 6).');
+    }
+    return { ssl: false, verified: null, issues };
+  }
+
+  let ssl;
+  let verified;
+  if (caFile) {
     let ca;
     try {
-      ca = fs.readFileSync(process.env.DB_SSL_CA_FILE, 'utf8');
+      ca = fs.readFileSync(caFile, 'utf8');
     } catch {
       throw new Error('[Config] DB_SSL_CA_FILE is set but cannot be read. Refusing to fall back to unverified TLS.');
     }
-    return { ssl: { ca, rejectUnauthorized: true }, verified: true };
+    ssl = { ca, rejectUnauthorized: true };
+    verified = true;
+  } else if (caPem) {
+    ssl = { ca: caPem.replace(/\\n/g, String.fromCharCode(10)), rejectUnauthorized: true };
+    verified = true;
+  } else if (rejectSetting === 'true' || urlVerifies) {
+    ssl = { rejectUnauthorized: true };
+    verified = true;
+  } else {
+    ssl = { rejectUnauthorized: false };
+    verified = false;
   }
-  if (process.env.DB_SSL_CA) {
-    return { ssl: { ca: process.env.DB_SSL_CA.replace(/\\n/g, String.fromCharCode(10)), rejectUnauthorized: true }, verified: true };
+
+  if (!verified && isProduction) {
+    issues.push(
+      'PostgreSQL TLS is not verified. Set DB_SSL_CA_FILE, DB_SSL_CA or DB_SSL_REJECT_UNAUTHORIZED=true (docs/PHASE_14_OPERATIONS.md section 6).'
+    );
   }
-  if (process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true') {
-    return { ssl: { rejectUnauthorized: true }, verified: true };
-  }
-  return { ssl: { rejectUnauthorized: false }, verified: false };
+  return { ssl, verified, issues };
 }
-const dbSsl = buildDbSsl();
+const dbTls = resolveDbTls(process.env, (process.env.NODE_ENV || 'development') === 'production');
 
 // Production never falls back to built-in secrets. Development/test keep convenience defaults.
 const IS_PRODUCTION = (process.env.NODE_ENV || 'development') === 'production';
@@ -207,9 +265,11 @@ const config = {
     database: parsedDbUrl?.database || process.env.DB_NAME || 'whatsapp_monitor',
     user: parsedDbUrl?.user || process.env.DB_USER || 'postgres',
     password: parsedDbUrl?.password || process.env.DB_PASSWORD || (IS_PRODUCTION ? '' : 'postgres'),
-    ssl: dbSsl.ssl,
-    sslVerified: dbSsl.verified,
+    ssl: dbTls.ssl,
+    sslVerified: dbTls.verified,
+    tlsIssues: dbTls.issues,
     url: process.env.DATABASE_URL || null,
+    urlWithoutSslParams: stripSslParams(process.env.DATABASE_URL || null),
   },
   adminSeed: {
     username: process.env.ADMIN_USERNAME || 'admin',
@@ -252,6 +312,7 @@ const config = {
     if (!parsedDbUrl?.password && !process.env.DB_PASSWORD) {
       issues.push('Database password is missing. Set DATABASE_URL with credentials or DB_PASSWORD.');
     }
+    issues.push(...config.db.tlsIssues);
     return issues;
   },
   /** Throws before any listener or worker starts when production secrets are missing, default or weak. */
@@ -267,5 +328,7 @@ const config = {
   isProduction: IS_PRODUCTION,
 };
 
+config.resolveDbTls = resolveDbTls;
+config.stripSslParams = stripSslParams;
 module.exports = config;
 
