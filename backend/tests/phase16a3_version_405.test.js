@@ -172,6 +172,95 @@ const close405 = (ctx, p) =>
     p.activeSessions.delete(SP);
   });
 
+  console.log('\n--- Phase 16A.6 primary resolver ---');
+
+  await check('primary resolver is fetchLatestWaWebVersion (no 404 Baileys master constant on the normal path)', async () => {
+    const { fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
+    const p = new BaileysWhatsAppProvider({ useSharedVersionCache: false });
+    assert.strictEqual(p.fetchVersionFn, fetchLatestWaWebVersion);
+  });
+
+  for (const [label, res] of [
+    ['isLatest false', { version: REMOTE_A, isLatest: false }],
+    ['missing version', { isLatest: true }],
+    ['wrong length', { version: [2, 3000], isLatest: true }],
+    ['non-integer revision', { version: [2, 3000, 1.5], isLatest: true }],
+    ['wrong major', { version: [3, 3000, 1100000001], isLatest: true }],
+    ['wrong minor', { version: [2, 2999, 1100000001], isLatest: true }],
+    ['zero revision', { version: [2, 3000, 0], isLatest: true }],
+    ['null response', null],
+  ]) {
+    await check(`invalid response (${label}) resolves to fallback and is never reported remote`, async () => {
+      const p = makeProvider(async () => res);
+      assert.deepStrictEqual(await p.getLatestVersion(), DEFAULT_CONNECTION_CONFIG.version);
+      assert.strictEqual(p._currentVersionSource(), 'baileys_default_fallback');
+      assert.ok(p._lastVersionLookupError, 'sanitized reason recorded');
+    });
+  }
+
+  await check('valid remote response clears a previous lookup error', async () => {
+    let fail = true;
+    const p = makeProvider(async () => { if (fail) throw new Error('down'); return { version: REMOTE_A, isLatest: true }; });
+    await p.getLatestVersion();
+    assert.strictEqual(p._lastVersionLookupError, 'down');
+    fail = false;
+    p.invalidateVersionCache();
+    assert.deepStrictEqual(await p.getLatestVersion(), REMOTE_A);
+    assert.strictEqual(p._lastVersionLookupError, null);
+  });
+
+  await check('forced 405 lookup is genuinely fresh: bypasses a cached remote version', async () => {
+    let next = REMOTE_A;
+    const p = makeProvider(async () => ({ version: next, isLatest: true }));
+    assert.deepStrictEqual(await p.getLatestVersion(), REMOTE_A);
+    next = REMOTE_B;
+    const ctx = makeContext();
+    ctx.lastVersionKey = REMOTE_A.join('.');
+    assert.strictEqual(await p._handleVersionRejected(ctx, SP), false);
+    assert.deepStrictEqual(await p.getLatestVersion(), REMOTE_B);
+  });
+
+  await check('forced lookup is not served by an in-flight normal lookup started before the rejection', async () => {
+    let calls = 0;
+    const p = makeProvider(async () => {
+      calls++;
+      if (calls === 1) await new Promise((r) => setTimeout(r, 150));
+      return { version: calls === 1 ? REMOTE_A : REMOTE_B, isLatest: true };
+    }, { versionTimeoutMs: 1000 });
+    const slow = p.getLatestVersion();
+    p.invalidateVersionCache();
+    const fresh = await p._refreshVersionSingleFlight(1000);
+    assert.deepStrictEqual(fresh, REMOTE_B);
+    assert.strictEqual(calls, 2, 'a new lookup was started');
+    await slow;
+  });
+
+  await check('bounded 405 retries: a repeated identical rejection stops with no reconnect', async () => {
+    let next = REMOTE_A;
+    const p = makeProvider(async () => ({ version: next, isLatest: true }));
+    const ctx = makeContext();
+    p.activeSessions.set(SP, ctx);
+    ctx.lastVersionKey = REMOTE_A.join('.');
+    next = REMOTE_B;
+    await close405(ctx, p);
+    assert.strictEqual(ctx.reconnectAttempts, 1);
+    clearTimeout(ctx.reconnectTimer);
+    ctx.reconnectTimer = null;
+    ctx.lastVersionKey = REMOTE_B.join('.');
+    await close405(ctx, p);
+    assert.strictEqual(ctx.status, 'Error', 'second identical rejection stops');
+    assert.strictEqual(ctx.reconnectTimer, null);
+    p.activeSessions.delete(SP);
+  });
+
+  await check('timeout: a hung resolver resolves to the fallback within the bound', async () => {
+    const p = makeProvider(() => new Promise(() => {}), { versionTimeoutMs: 30 });
+    const t0 = Date.now();
+    assert.deepStrictEqual(await p.getLatestVersion(), DEFAULT_CONNECTION_CONFIG.version);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.strictEqual(p._lastVersionLookupError, 'Version lookup timeout');
+  });
+
   console.log(`\n  Phase 16A.3 version/405 results: ${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 })();

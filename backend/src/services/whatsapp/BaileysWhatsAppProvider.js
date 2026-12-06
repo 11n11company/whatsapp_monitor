@@ -22,7 +22,7 @@ const config = require('../../config/env');
 const { LeaseRetryScheduler } = require('./LeaseRetryScheduler');
 
 const makeWASocket = baileys.default || baileys.makeWASocket;
-const { DisconnectReason, Browsers, fetchLatestBaileysVersion, DEFAULT_CONNECTION_CONFIG, proto } = baileys;
+const { DisconnectReason, Browsers, fetchLatestWaWebVersion, DEFAULT_CONNECTION_CONFIG, proto } = baileys;
 const HistorySyncType = proto?.HistorySync?.HistorySyncType || {};
 
 // Max automated network reconnection attempts before marking session Disconnected/Error
@@ -38,6 +38,24 @@ const VERSION_REJECTED_STATUS = 405;
 const FORCED_VERSION_LOOKUP_TIMEOUT_MS = 5000;
 let sharedVersionCache = null;
 let inFlightVersionLookup = null;
+
+/**
+ * Validates a resolver response. Only a well-formed, self-reported latest revision counts as remote; anything else is
+ * rejected so the caller uses the installed fallback and never reports it as a successful remote resolution.
+ */
+function validateWaVersionResponse(res) {
+  if (!res || res.isLatest !== true || !Array.isArray(res.version) || res.version.length !== 3) {
+    return { ok: false, reason: 'invalid version response' };
+  }
+  const [major, minor, revision] = res.version;
+  if (![major, minor, revision].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+    return { ok: false, reason: 'non-integer version tuple' };
+  }
+  if (major !== 2 || minor !== 3000 || revision <= 0) {
+    return { ok: false, reason: 'unexpected version tuple' };
+  }
+  return { ok: true, version: [major, minor, revision] };
+}
 
 function getSupportedBaileysFallbackVersion() {
   const ver = DEFAULT_CONNECTION_CONFIG?.version;
@@ -79,7 +97,8 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
 
     // Injectable adapters (defaulting to real Baileys & encrypted auth) for clean verification
     this.makeSocketFn = options.makeSocketFn || makeWASocket;
-    this.fetchVersionFn = options.fetchVersionFn || fetchLatestBaileysVersion;
+    // Primary resolver: live WhatsApp Web revision (sw.js client_revision). Baileys' master constant is not used.
+    this.fetchVersionFn = options.fetchVersionFn || fetchLatestWaWebVersion;
     this.useAuthStateFn = options.useAuthStateFn || useEncryptedAuthState;
     this.versionCacheTtlMs = options.versionCacheTtlMs ?? DEFAULT_VERSION_CACHE_TTL_MS;
     this.fallbackVersionCacheTtlMs = options.fallbackVersionCacheTtlMs ?? FALLBACK_VERSION_CACHE_TTL_MS;
@@ -402,7 +421,9 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
   }
 
   /**
-   * Single-flight remote lookup with timeout & safe Baileys default fallback
+   * Single-flight lookup of the live WhatsApp Web version, bounded by timeoutMs. A valid self-reported remote revision
+   * is cached as 'remote'. Failed, timed-out or invalid responses resolve to the installed Baileys default and are
+   * cached under a fallback source, never reported as remote.
    */
   async _refreshVersionSingleFlight(timeoutMs = this.versionTimeoutMs) {
     if (this.useSharedVersionCache && inFlightVersionLookup) {
@@ -416,55 +437,48 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     const run = (async () => {
       let timeoutId = null;
       try {
-        const versionPromise = Promise.resolve(this.fetchVersionFn());
+        // Promise.resolve().then keeps the call asynchronous, so 'run' is assigned before the finally block executes.
+        const versionPromise = Promise.resolve().then(() =>
+          this.fetchVersionFn({ signal: AbortSignal.timeout(timeoutMs) })
+        );
         const timeoutPromise = new Promise((_, reject) => {
           timeoutId = setTimeout(() => reject(new Error('Version lookup timeout')), timeoutMs);
         });
 
         const res = await Promise.race([versionPromise, timeoutPromise]);
-        const resolvedVersion = Array.isArray(res?.version) ? [...res.version] : getSupportedBaileysFallbackVersion();
-        const isRemoteLatest = res?.isLatest !== false && Array.isArray(res?.version);
-        const source = isRemoteLatest ? 'remote' : 'baileys_fallback';
-        if (isRemoteLatest) this._lastVersionLookupError = null;
-        const ttlMs = isRemoteLatest ? this.versionCacheTtlMs : this.fallbackVersionCacheTtlMs;
-        const entry = { version: resolvedVersion, fetchedAt: Date.now(), ttlMs, source };
+        const validated = validateWaVersionResponse(res);
+        if (!validated.ok) throw new Error(validated.reason);
 
-        if (this.useSharedVersionCache) sharedVersionCache = entry;
-        this._instanceVersionCache = entry;
-        this.cachedVersion = resolvedVersion;
-
+        this._commitVersionEntry({ version: validated.version, fetchedAt: Date.now(), ttlMs: this.versionCacheTtlMs, source: 'remote' });
+        this._lastVersionLookupError = null;
         perfLogger.logPerf('wa.version.lookup', {
           versionLookupDurationMs: Date.now() - lookupStart,
           versionCacheHit: false,
-          source,
-          fallbackUsed: !isRemoteLatest,
+          source: 'remote',
+          fallbackUsed: false,
         });
-        return resolvedVersion;
+        return validated.version;
       } catch (err) {
         const fallbackVersion = getSupportedBaileysFallbackVersion();
         this._lastVersionLookupError = String(err?.message || 'unknown').slice(0, 160);
-        const entry = {
-          version: fallbackVersion,
-          fetchedAt: Date.now(),
-          ttlMs: this.fallbackVersionCacheTtlMs,
-          source: 'baileys_default_fallback',
-        };
-        if (this.useSharedVersionCache) sharedVersionCache = entry;
-        this._instanceVersionCache = entry;
-        this.cachedVersion = fallbackVersion;
+        this._commitVersionEntry({ version: fallbackVersion, fetchedAt: Date.now(), ttlMs: this.fallbackVersionCacheTtlMs, source: 'baileys_default_fallback' });
 
         perfLogger.logPerf('wa.version.lookup', {
           versionLookupDurationMs: Date.now() - lookupStart,
           versionCacheHit: false,
           source: 'baileys_default_fallback',
           fallbackUsed: true,
-          error: err.message,
+          error: this._lastVersionLookupError,
         });
         return fallbackVersion;
       } finally {
         clearTimeout(timeoutId);
-        if (this.useSharedVersionCache) inFlightVersionLookup = null;
-        this._inFlightVersionLookup = null;
+        // Clear only the pointer that still refers to this run, so a fresh forced lookup is never overwritten
+        if (this.useSharedVersionCache) {
+          if (inFlightVersionLookup === run) inFlightVersionLookup = null;
+        } else if (this._inFlightVersionLookup === run) {
+          this._inFlightVersionLookup = null;
+        }
       }
     })();
 
@@ -472,6 +486,13 @@ class BaileysWhatsAppProvider extends WhatsAppProvider {
     else this._inFlightVersionLookup = run;
 
     return run;
+  }
+
+  /** Stores a resolved version in the shared (or instance) cache. */
+  _commitVersionEntry(entry) {
+    if (this.useSharedVersionCache) sharedVersionCache = entry;
+    this._instanceVersionCache = entry;
+    this.cachedVersion = entry.version;
   }
 
   /**
