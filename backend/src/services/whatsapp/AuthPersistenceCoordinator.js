@@ -108,6 +108,8 @@ class AuthPersistenceCoordinator {
       keySetMutations: 0,
       keySetTotalMs: 0,
       keySetDbMs: 0,
+      keyBatchFunctionCalls: 0,
+      keyBatchTransactionalCalls: 0,
       keySetDiskMs: 0,
       dbReads: 0,
       dbWrites: 0,

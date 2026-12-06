@@ -370,8 +370,9 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
     const tDb0 = Date.now();
     // Apply all DB mutations FIRST in ONE transactional round trip (`UNNEST` + `ANY` delete)
     // so DB revision/epoch fencing fails closed before local cache or disk mutates.
+    let dbRes = null;
     if (salespersonId) {
-      await WhatsAppAuthModel.applyKeyMutationsBatch(salespersonId, {
+      dbRes = await WhatsAppAuthModel.applyKeyMutationsBatch(salespersonId, {
         upserts: upserts.map((u) => ({ keyName: u.keyName, encryptedPayload: u.encryptedPayload })),
         deletes: deletes.map((d) => d.keyName),
         accountEpoch: targetEpoch,
@@ -379,8 +380,21 @@ async function useEncryptedAuthState(sessionDir, customKey = null, salespersonId
         writerId,
       });
       coordinator.metrics.dbWrites += 1;
+      if (dbRes?.dbPath === 'function') coordinator.metrics.keyBatchFunctionCalls += 1;
+      else if (dbRes?.dbPath === 'transactional') coordinator.metrics.keyBatchTransactionalCalls += 1;
     }
-    coordinator.metrics.keySetDbMs += Date.now() - tDb0;
+    const keyBatchDbMs = Date.now() - tDb0;
+    coordinator.metrics.keySetDbMs += keyBatchDbMs;
+    // Aggregate diagnostics only (counts, durations, queue state). No identifiers or key material.
+    perfLogger.logPerf('wa.auth.key_batch', {
+      dbPath: dbRes?.dbPath || 'none',
+      upserts: upserts.length,
+      deletes: deletes.length,
+      dbMs: keyBatchDbMs,
+      queueDepth: coordinator.pendingChainCount,
+      queueWaitTotalMs: coordinator.metrics.totalWaitMs,
+      peakQueueDepth: coordinator.metrics.peakQueueDepth,
+    });
 
     // Apply local disk mirror after the durable commit. Each key is its own file, so writes run with
     // bounded concurrency (KEY_DISK_CONCURRENCY) instead of one await per key. Disk failures are tolerated

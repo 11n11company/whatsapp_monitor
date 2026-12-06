@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { INSTANCE_ID } = require('../services/whatsapp/instanceIdentity');
+const perfLogger = require('../utils/perfLogger');
 
 // Session row read under FOR SHARE so the epoch and lease-owner checks are atomic with the key write.
 const OWNER_EPOCH_SELECT = `SELECT COALESCE(account_epoch, 1) AS account_epoch, owner_instance_id,
@@ -27,6 +28,16 @@ const OWNER_AND_KEY_LOCK_SQL = `
   )
   SELECT (SELECT COALESCE(json_agg(owner), '[]'::json) FROM owner) AS owner_rows,
          (SELECT COALESCE(json_agg(locked), '[]'::json) FROM locked) AS locked_rows;`;
+
+// Migration 013: one parameterized call performs the whole strict-revision batch atomically (one round trip).
+const KEY_BATCH_FUNCTION_SQL = 'SELECT whatsapp_apply_auth_key_mutations($1::uuid, $2::varchar, $3::bigint, $4::bigint, $5::varchar[], $6::varchar[], $7::bytea[], $8::varchar[]) AS result';
+// Function RAISE SQLSTATEs mapped to the application error codes used by the coordinator.
+const AUTH_FUNCTION_ERROR_CODES = { AW401: 'STALE_AUTH_WRITE', AW402: 'AUTH_OWNERSHIP_UNVERIFIED' };
+const UNDEFINED_FUNCTION_SQLSTATE = '42883';
+// Only "this function does not exist" means migration 013 is missing. An undefined function raised inside the body has another name.
+const MISSING_AUTH_FUNCTION_MESSAGE = /function whatsapp_apply_auth_key_mutations\(/;
+// Set once when migration 013 is not applied; the legacy transactional path is used from then on.
+let keyBatchFunctionMissing = false;
 
 /**
  * Auth writes require valid ownership: the writer must hold a live lease on the account.
@@ -242,7 +253,7 @@ class WhatsAppAuthModel {
    */
   static async applyKeyMutationsBatch(
     salespersonId,
-    { upserts = [], deletes = [], accountEpoch = null, revision = null, writerId = null } = {}
+    { upserts = [], deletes = [], accountEpoch = null, revision = null, writerId = null, transactionalOnly = false } = {}
   ) {
     if (!salespersonId) return { upserted: 0, deleted: 0 };
     if (upserts.length === 0 && deletes.length === 0) return { upserted: 0, deleted: 0 };
@@ -252,13 +263,27 @@ class WhatsAppAuthModel {
     const revNum = Number(revision || 1);
     const writerStr = String(writerId || INSTANCE_ID).slice(0, 128);
 
+    if (useStrictRevision && !transactionalOnly && !keyBatchFunctionMissing) {
+      try {
+        return await this._applyStrictKeyBatchFunction(salespersonId, { upserts, deletes, epochNum, revNum, writerStr });
+      } catch (err) {
+        if (err?.code !== UNDEFINED_FUNCTION_SQLSTATE || !MISSING_AUTH_FUNCTION_MESSAGE.test(String(err.message || ''))) throw err;
+        if (!keyBatchFunctionMissing) {
+          // One sanitized warning per process: no SQL, parameters, identifiers or key material.
+          console.warn('[WhatsAppAuth] Migration 013 (whatsapp_apply_auth_key_mutations) is not applied; using the transactional key batch path.');
+          perfLogger.logPerf('wa.auth.key_batch_fallback', { reason: 'migration_013_missing' });
+        }
+        keyBatchFunctionMissing = true; // fall through to the legacy transactional path
+      }
+    }
+
     if (upserts.length === 1 && deletes.length === 0 && useStrictRevision) {
       await this.upsertEncryptedKeyWithRevision(salespersonId, upserts[0].keyName, upserts[0].encryptedPayload, {
         accountEpoch: epochNum,
         revision: revNum,
         writerId: writerStr,
       });
-      return { upserted: 1, deleted: 0, accountEpoch: epochNum, revision: revNum };
+      return { upserted: 1, deleted: 0, accountEpoch: epochNum, revision: revNum, dbPath: 'transactional' };
     }
 
     const wrapped = await db.withTransaction(async (client) => {
@@ -374,7 +399,44 @@ class WhatsAppAuthModel {
       return { upserted, deleted, accountEpoch: epochNum, revision: revNum };
     });
 
-    return wrapped.result;
+    return { ...wrapped.result, dbPath: 'transactional' };
+  }
+
+  /**
+   * Strict-revision batch as ONE statement: owner fence, key locks, revision fence, upserts and deletes all run inside
+   * whatsapp_apply_auth_key_mutations (migration 013). A rejected batch rolls back entirely. Encrypted payloads only.
+   */
+  static async _applyStrictKeyBatchFunction(salespersonId, { upserts, deletes, epochNum, revNum, writerStr }) {
+    const lockKeys = ['creds', ...upserts.map((u) => u.keyName), ...deletes];
+    let res;
+    try {
+      res = await db.query(KEY_BATCH_FUNCTION_SQL, [
+        salespersonId,
+        writerStr,
+        epochNum,
+        revNum,
+        lockKeys,
+        upserts.map((u) => u.keyName),
+        upserts.map((u) => u.encryptedPayload),
+        deletes,
+      ]);
+    } catch (err) {
+      const mapped = AUTH_FUNCTION_ERROR_CODES[err?.code];
+      if (mapped) {
+        const e = new Error(err.message);
+        e.code = mapped;
+        throw e;
+      }
+      throw err;
+    }
+    const out = res.rows[0]?.result || {};
+    return {
+      upserted: Number(out.upserted || 0),
+      deleted: Number(out.deleted || 0),
+      accountEpoch: epochNum,
+      revision: revNum,
+      dbPath: 'function',
+    };
   }
 
   /**

@@ -35,5 +35,7 @@
   "tests/phase14_spool_durability.test.js",
   "tests/phase14_history_gaps.test.js",
   "tests/phase14_sse_replay.test.js",
-  "tests/phase15b_db_tls.test.js"
+  "tests/phase15b_db_tls.test.js",
+  "tests/phase16b2_auth_key_function.test.js",
+  "tests/phase16b2_auth_key_integration.test.js"
 ]
